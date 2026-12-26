@@ -1,0 +1,18 @@
+{
+  "compaction-handoff-watch": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/compact-watch.cjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/compact-watch.cjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
