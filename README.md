@@ -1,22 +1,87 @@
-# session-handoff (v3.0)
+# Session Handoff — Antigravity 长会话防失忆与无损交接插件
 
-Antigravity 全局插件：基于实测平台钩子边界打造的**零盲跑双钩子防失忆** + **日志实跑验证证据直采** + **单步增量接班（`resume`）**系统。
+> **长对话聊久了，AI 突然失忆、漏掉未做完的波次、提前假装干完收工，或者想换新窗口却怕上下文丢失、模型被降级？**
+>
+> **Session Handoff** 是专为 Antigravity 打造的本地插件：它在后台默默盯住上下文水位与压缩事件，压缩时自动把未完成清单与踩坑排雷塞回上下文；当对话该换新窗口时，只需回复两个字 **「交接」**，自动采集真实 Git 与实跑测试证据，并支持确认后不降级模型一键开新窗。
 
-## 核心设计
+---
 
-1. **零盲跑双钩子协作（`PostInvocation` + `Stop`）**：
-   - **`PostInvocation`**（唯一读盘/解析主控）：检测到新压缩且 `plan-ledger.md` 有未完成项时（无论中途还是尾步，遵循首次建账 `+1000ms` 防回声），**立即**回注置顶排雷与未完成总账并推进水位；若是尾步且非静音/直接交接，在状态文件落一次性标记 `pendingStopCheckAt` 并暂缓交接提示条；
-   - **`Stop`**（零日志扫描、零总账解析）：只读并立即撕毁 `pendingStopCheckAt`；仅当 `terminationReason === "NO_TOOL_CALL" && fullyIdle === true && continuationActive !== true` 时返回 1 句轻提醒 `decision: "continue"` 自动拉回假收官（等子代理 `fullyIdle=false`、用户取消或已续跑过一次时绝不误触发）；
-   - 回答末尾 0-token 交接提示条由 `config.json` 中独立开关 `remindCard` 控制（默认 `true`），并附带实时 token 水位与总账余项；0 压缩但实时水位达到 `preCompactionTokens`（默认 `380000`）时，每会话自动触发 1 次首次压缩前无损预告；通过 512 B 首行嗅探跳过全部子代理（经 303 份真实日志实测 0 误差）。
-2. **置顶排雷活页总账（`rules/AGENTS.md`）**：
-   - 单文件 `<Artifact Directory Path>/scratch/plan-ledger.md`：顶部紧跟 `# 标题` 置顶 `## 关键拍板与排雷`（≤ 6 KB 独立区，永远放所有 `## Wave` 之前防截断，不计入 `unmarkedCount`/`hasOpenWork`，即使全波次勾销交接时仍完整携带）。
-3. **证据驱动确定性 CLI（`scripts/handoff.mjs`）**：
-   - `collect`：直采 Git 基线 + 轻量 `dirtyFileHashes`（≤ 256 KB 脏文件哈希）、从 `transcript.jsonl` 自动配对抽取最近 12 条非纯查询实跑命令与真实退出码（兼容双层 JSON 参数、后台任务终态、自动基于 `startStep`/`startTime` + 脏文件 mtime + HEAD 提交时间贴 `[STALE]` 过期标记）、踩坑→修通步骤线索、源 `transcript_full.jsonl` 一手 `CHECKPOINT` 精确行号坐标、去噪 `USER_INPUT` 时间线及置顶排雷/总账；
-   - `resume <file>`（合并替代旧 `verify` + `adopt`，兼容读取 v2/v3 交接单）：仅对**错仓库（同仓 worktree 通过 `git-common-dir` 放行）与切分支**做 exit 2 硬拦截；对并行窗口新增提交/脏改动非阻断输出增量清单（含 `HISTORY_REWRITTEN` 与已脏文件原地改写检出）+ 目标引用文件保鲜告警，并一步无损承接源 `plan-ledger.md`；
-   - `launch <file>`：只读 preflight 校验后，透传 `projectId`/`environmentId`、动态多跳标题与真实 `model` 调用 `CreateConversation`（拒绝静默降级 `flash`）；
-   - `status` / `mute` / `prompt`：4 维健康体检（实时 token 水位、压缩轮次、步数/回合数、热点返工文件与近期失败摩擦）、按会话静音、导出两步启动词。
+## 核心能力（你能直接感受到的 4 件事）
+
+1. **压缩不失忆**：长任务发生上下文压缩时，自动把「置顶关键拍板/排雷」和「尚未勾销的任务清单」立即回注给 AI，已完成波次自动折叠省上下文。
+2. **尾步防“假收官”**：如果压缩恰好发生在回答末尾导致 AI 漏掉后续步骤停了下来，会自动温和拉回续跑一次（等子代理、用户主动取消或已续跑过绝不打扰）。
+3. **无痛换新窗口**：在首次压缩前（默认 ~380K tokens）和压缩达阈值（默认 3 轮）时，在回答末尾给出不消耗模型 token 的提示条；回复 **「交接」** 即可自动生成带真实 Git 基线、实跑测试结果与 `[STALE]` 过期标记的交接文档。
+4. **防降级一键建窗 + 增量接班**：经你确认后可一键在同项目打开新窗口，强制继承当前真实模型（绝不静默降级为 `flash`）；新窗口执行单条 `resume` 命令即可核对仓库/分支安全、汇报交接期间的新增提交与目标文件变动，并自动承接未完成总账。
+
+---
+
+## 1 分钟安装
+
+### 环境要求
+- 已安装 **Antigravity**、**Git** 与 **Node.js ≥ 20**（如需运行自带 LCOV 覆盖率门禁，建议 Node.js ≥ 22）。
+
+### 安装命令
+
+**Windows (PowerShell)**：
+```powershell
+git clone https://github.com/rainiva/session-handoff.git "$HOME\.gemini\config\plugins\session-handoff"
+```
+
+**macOS / Linux**：
+```bash
+git clone https://github.com/rainiva/session-handoff.git "$HOME/.gemini/config/plugins/session-handoff"
+```
+
+安装完成后，在 Antigravity 的 **Plugins Manager** 中确认 `session-handoff` 已启用，新开一个对话窗口即可生效。
+
+### 验证是否可用
+在任意对话中直接输入：
+> `检查当前会话已压缩多少轮`
+
+或在终端快速测试脚本入口：
+```powershell
+node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs"
+```
+
+---
+
+## 日常怎么用（不需要背命令行）
+
+### 1. 平时正常干活：自动低打扰守护
+插件会在后台自动监测上下文水位与压缩轮次。当接近首次压缩或达到提醒阈值时，回答末尾会自动显示一条仅你可见（0 token）的提示卡片：
+
+> **首次压缩前无损交接预告**：当前窗口上下文水位已达 **~405K / ~512K tokens**（已跑 180 步），即将触发首次压缩（本预告每会话仅提示 1 次）。
+> 若当前阶段刚好收尾，趁尚未发生有损压缩直接回复 **「交接」** 最干净；回复 **「静音交接」** 关闭本窗口提醒。
+
+### 2. 想换新窗口：3 步无损接班
+1. **回复「交接」**：在旧窗口直接发送 `交接`（或 `/session-handoff`）。
+2. **自动采集真实证据**：插件自动从 Git 与本地日志直采分支、HEAD、未提交文件哈希、实跑测试命令及 `[STALE]` 过期标记、踩坑→修通步骤、源日志一手 `CHECKPOINT` 行号坐标与未完成总账；AI 仅补写 ≤ 15 行收尾摘要。
+3. **无缝切到新窗口**（二选一）：
+   - **同项目一键开新窗**：确认 AI 汇报的模型与项目 ID 后点头同意，自动打开新窗口接班；
+   - **手动 / 切目录开新窗**：复制生成的两步启动提示词粘贴到新窗口即可。
+
+### 3. 常用对话口令速查
+
+| 你想做什么 | 直接在对话里说 |
+| :--- | :--- |
+| 整理当前进度并换新窗口 | `交接` / `把当前进度整理成交接文档，准备在新窗口继续` |
+| 体检当前窗口健康状态（4 维指标） | `检查当前会话已压缩多少轮并评估是否需要交接` |
+| 仅关闭当前窗口的交接提示条 | `静音交接`（不影响多波次总账的压缩防失忆保护） |
+| 调整全局提醒阈值 | `把长会话交接提醒的压缩阈值改成 4 轮` |
+
+---
+
+## 安全与隐私承诺
+
+- **100% 本地运行，零外部上传**：全部脚本仅操作本机日志文件、状态文件与本地 Git 仓库，不向任何第三方服务上传代码或对话（一键建窗仅在你明确点头后调用本机 Antigravity `ConversationService`）。
+- **绝不写脏 Git 工作区**：交接文档默认落盘至已 `.gitignore` 的 `local/handoff/` 或会话 `scratch/` 目录；遇到未忽略路径默认拒绝写入。
+- **完全可控，随时静音或关闭**：提示卡片不占用模型上下文 token，可按单个窗口静音，也可在 `config.json` 单独关闭卡片只保留防失忆功能。
+
+---
 
 ## 配置项（`config.json`）
+
+编辑插件根目录下的 [`config.json`](config.json)（或通过同名环境变量覆盖）：
 
 ```json
 {
@@ -28,18 +93,64 @@ Antigravity 全局插件：基于实测平台钩子边界打造的**零盲跑双
 }
 ```
 
-- `enabled`：总开关（环境变量 `SESSION_HANDOFF_ENABLED`）。
-- `remindCard`：回答末尾 0-token 交接提示条独立开关（默认 `true`，环境变量 `SESSION_HANDOFF_REMIND_CARD`；关闭时防失忆保护仍生效）。
-- `threshold`：首次提醒的压缩轮次（默认 `3`，环境变量 `SESSION_HANDOFF_THRESHOLD`）。
-- `remindEvery`：首次提醒后每新增多少轮在回合结束时再提醒（默认 `2`，`0` 表示每会话仅一次，环境变量 `SESSION_HANDOFF_REMIND_EVERY`）。
-- `preCompactionTokens`：0 压缩时首次压缩前 1 次无损预告的实时 token 水位阈值（默认 `380000`，`0` 关闭，环境变量 `SESSION_HANDOFF_PRE_COMPACTION_TOKENS`）。
+| 字段 | 默认值 | 环境变量 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `true` | `SESSION_HANDOFF_ENABLED` | 插件总开关 |
+| `remindCard` | `true` | `SESSION_HANDOFF_REMIND_CARD` | 回答末尾 0-token 交接提示条独立开关（关闭时防失忆保护仍生效） |
+| `threshold` | `3` | `SESSION_HANDOFF_THRESHOLD` | 首次弹出交接提醒的压缩轮次阈值 |
+| `remindEvery` | `2` | `SESSION_HANDOFF_REMIND_EVERY` | 首次提醒后每新增多少轮再提醒一次（`0` 表示每会话仅提醒 1 次） |
+| `preCompactionTokens` | `380000` | `SESSION_HANDOFF_PRE_COMPACTION_TOKENS` | 0 压缩时首次压缩前 1 次预告的水位阈值（`0` 关闭） |
 
-## 运行测试
+---
+
+## 进阶与开发者文档
+
+<details>
+<summary><strong>点击展开：架构原理、CLI 速查与测试质量门禁（覆盖率 + 18 项变异杀伤力）</strong></summary>
+
+### 架构流程
+
+```mermaid
+flowchart LR
+  A["PostInvocation 钩子（唯一读盘与解析主控）"] -->|"新压缩 + 有未完成总账"| B["立即回注置顶排雷与未完成总账"]
+  B -->|"尾步且非静音/交接"| C["落一次性票据 pendingStopCheckAt"]
+  C --> D["Stop 钩子（零日志扫描、撕票放行）"]
+  D -->|"NO_TOOL_CALL + fullyIdle + 未续跑"| E["返回 continue 自动拉回假收官"]
+  F["handoff.mjs collect"] -->|"直采 Git / 日志证据 / CHECKPOINT 坐标"| G["生成 v3 交接快照"]
+  G --> H["handoff.mjs launch（只读 preflight + 防降级建窗）"]
+  G --> I["handoff.mjs resume（错仓/切分支拦截 + 增量告警 + 承接总账）"]
+```
+
+### 核心设计要点
+
+1. **零盲跑双钩子协作（`PostInvocation` + `Stop`）**：
+   - **`PostInvocation`**（[`scripts/compact-watch.cjs`](scripts/compact-watch.cjs)）：检测到新压缩且 `scratch/plan-ledger.md` 有未完成项时（遵循首次建账 `+1000ms` 防回声），立即回注置顶排雷与未完成总账并推进水位；若是尾步且非静音/直接交接，落一次性 `pendingStopCheckAt` 并暂缓提醒卡片；通过 512 B 首行嗅探跳过全部子代理。
+   - **`Stop`**：零日志扫描、零总账解析，只读并立即撕毁 `pendingStopCheckAt`；仅在 `NO_TOOL_CALL && fullyIdle === true && continuationActive !== true` 时触发 1 次轻续跑。
+2. **置顶排雷活页总账（[`rules/AGENTS.md`](rules/AGENTS.md)）**：
+   - 仅主会话多波次任务维护 `<Artifact Directory Path>/scratch/plan-ledger.md`，顶部置顶 `## 关键拍板与排雷`（≤ 6 KB 独立区，不计入 `unmarkedCount`/`hasOpenWork`，全波次勾销后交接仍完整保留）。
+3. **证据驱动确定性 CLI（[`scripts/handoff.mjs`](scripts/handoff.mjs)）**：
+   - `collect [--cwd <dir>] [--slug <topic>] [--out <path>]`：直采 Git 基线与轻量脏文件哈希、从 `transcript.jsonl` 抽取实跑验证命令（支持双层引号参数、真实 `<SYSTEM_MESSAGE>` 多任务打包解析与自动 `[STALE]` 过期检测）、踩坑→修通线索、`transcript_full.jsonl` 一手 `CHECKPOINT` 行号坐标及去噪用户诉求时间线；
+   - `resume <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]`：兼容 v2/v3 交接单，仅对错仓（同仓 linked worktree 通过 `git-common-dir` 放行）与切分支做 `exit 2` 硬拦截；对并行提交与原地改写非阻断输出增量与目标文件保鲜告警，并无损承接总账；
+   - `launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo]`：只读 preflight 校验后透传 `projectId`/`environmentId`、多跳标题与真实 `model` 调用 `CreateConversation`；
+   - `status` / `mute [--off]` / `prompt <handoff-file>`：4 维健康体检、按会话静音开关、导出两步启动词。
+
+### 运行测试与质量自证门禁
 
 ```powershell
-# 日常单测回归（全密封隔离，不依赖宿主 config.json）
+# 日常单测回归（25 项全密封测试，不依赖宿主 config.json 与环境变量）
 node --test --test-timeout=30000 .\tests\compact-watch.test.mjs .\tests\handoff-kit.test.mjs
 
-# 确定性测试自证门禁（生产代码 LCOV 覆盖率硬门槛 + 毒化 config.json 密封自检 + 18 项隔离变异杀伤力）
+# 确定性测试质量自证门禁：
+# 1. 生产代码 LCOV 覆盖率硬门槛（仅计 scripts/*：compact-watch.cjs ≥96%/90%/98%，handoff.mjs ≥92%/81%/95%）
+# 2. 隔离副本 config.json + 恶意环境变量双毒化密封自检
+# 3. 18 项语义变异体隔离并发杀伤力验证（要求 18/18 = 100% KILLED，输出精确击杀用例）
 node .\scripts\test-quality.mjs
 ```
+
+</details>
+
+---
+
+## License
+
+[MIT](LICENSE)
