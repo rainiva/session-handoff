@@ -11,7 +11,7 @@ const COPY_ITEMS = ['scripts', 'tests', 'config.json', 'hooks.json', 'plugin.jso
 // Production-only coverage floors (test files excluded via --test-coverage-include=scripts/*).
 const COVERAGE_THRESHOLDS = Object.freeze({
   'scripts/compact-watch.cjs': { line: 96, branch: 90, funcs: 98 },
-  'scripts/handoff.mjs': { line: 92, branch: 81, funcs: 95 },
+  'scripts/handoff.mjs': { line: 92, branch: 83, funcs: 95 },
 });
 
 const MUTANTS = Object.freeze([
@@ -90,11 +90,12 @@ const MUTANTS = Object.freeze([
     description: 'Disable transcript truncation reset in scanCompactionsIncremental',
   },
 
-  // handoff.mjs (M10..M18)
+  // handoff.mjs (M10..M18) — each paired with its dedicated guard test to guarantee zero false-kills
   {
     id: 'M10',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runLaunch safety gates',
     target: 'if (!model) throw new Error(\'Refusing to launch conversation without an explicit model ID (ConversationService defaults to "flash"). Pass --model <id>.\');',
     replacement: '/* M10: stripped model guard */',
     description: 'Strip missing-model anti-flash-downgrade guard in runLaunch',
@@ -103,6 +104,7 @@ const MUTANTS = Object.freeze([
     id: 'M11',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runLaunch safety gates',
     target: "if (!projectId && !flags['allow-no-project']) throw new Error('Refusing to launch conversation without projectId. Pass --project-id <id> or --allow-no-project.');",
     replacement: '/* M11: stripped projectId guard */',
     description: 'Strip missing-projectId guard in runLaunch',
@@ -111,6 +113,7 @@ const MUTANTS = Object.freeze([
     id: 'M12',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runLaunch safety gates',
     target: "if (!pre.ok) throw new Error(`Refusing to launch handoff (${pre.status}): ${pre.blockers.join(' | ')} (fix blocker or pass --skip-preflight)`);",
     replacement: '/* M12: stripped preflight blocker guard */',
     description: 'Strip preflight BLOCKED guard in runLaunch',
@@ -119,6 +122,7 @@ const MUTANTS = Object.freeze([
     id: 'M13',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'cross-module state sync',
     target: 'advanceReminderWatermarkAfterCollect(ctx, transcript, ledgerInfo, env);',
     replacement: '/* M13: stripped post-collect watermark sync */',
     description: 'Strip advanceReminderWatermarkAfterCollect cross-module sync in runCollect',
@@ -127,6 +131,7 @@ const MUTANTS = Object.freeze([
     id: 'M14',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'cross-module state sync',
     target: "writeFileSync(target, content, 'utf8');\n  if (ctx.transcriptPath && existsSync(ctx.transcriptPath)) {",
     replacement: "writeFileSync(target, content, 'utf8');\n  if (false && ctx.transcriptPath && existsSync(ctx.transcriptPath)) {",
     description: 'Strip post-resume state persistence in adoptLedgerForResume',
@@ -135,6 +140,7 @@ const MUTANTS = Object.freeze([
     id: 'M15',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'unignored pollution guard',
     target: 'if (!flags.force) throw new Error(`Target plan ledger already exists with different content: "${toPosixPath(target)}". Pass --force to overwrite.`);',
     replacement: '/* M15: stripped overwrite guard */',
     description: 'Strip target plan-ledger conflict overwrite guard in adoptLedgerForResume',
@@ -143,6 +149,7 @@ const MUTANTS = Object.freeze([
     id: 'M16',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'unignored pollution guard',
     target: "if (rel && !rel.startsWith('..') && !isAbsolute(rel) && !runGit(gitSnapshot.repoRoot, ['check-ignore', '-q', toPosixPath(rel)]).ok) {",
     replacement: 'if (false && rel) {',
     description: 'Strip --out unignored repo path pollution guard in resolveOutputPath',
@@ -151,6 +158,7 @@ const MUTANTS = Object.freeze([
     id: 'M17',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'same-repo worktree',
     target: 'const expId = expected.gitCommonDir || expected.repoRoot;\n      const curId = expected.gitCommonDir ? current.gitCommonDir : current.repoRoot;',
     replacement: 'const expId = expected.repoRoot;\n      const curId = current.repoRoot;',
     description: 'Degrade gitCommonDir repo identity check to repoRoot on both sides (must be killed solely by linked worktree test)',
@@ -159,9 +167,101 @@ const MUTANTS = Object.freeze([
     id: 'M18',
     file: 'scripts/handoff.mjs',
     testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'SYSTEM_MESSAGE',
     target: 'const segments = e.content.split(/(?=^\\[Message\\]\\s+timestamp=)/m);',
     replacement: 'const segments = e.content.split(/(?=^\\[Message\\]\\s+timestamp=)/m).slice(0, 2);',
     description: 'Truncate bundled <SYSTEM_MESSAGE> segments after 1st [Message] (breaks multi-task terminal parsing)',
+  },
+  // v3.1 baton-pass, config safety & cleanup guards (M19..M26)
+  {
+    id: 'M19',
+    file: 'scripts/compact-watch.cjs',
+    testFile: 'tests/compact-watch.test.mjs',
+    testPattern: 'utility helpers',
+    target: ': cfg.archiveOldOnLaunch === true,',
+    replacement: ': cfg.archiveOldOnLaunch !== false,',
+    description: 'Invert archiveOldOnLaunch legacy default from false to true (risks auto-hiding unread windows)',
+  },
+  {
+    id: 'M20',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: 'const archived = [];\n  const failed = [];\n  if (apply) {',
+    replacement: 'const archived = [];\n  const failed = [];\n  if (true || apply) {',
+    description: 'Bypass cleanup default dry-run guard so preview executes real archive mutations',
+  },
+  {
+    id: 'M21',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: "else if (runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') keep.push({ id: c.id, title, reason: 'running' });",
+    replacement: "else if (runState === 'RUN_STATE_CANCELLING') keep.push({ id: c.id, title, reason: 'running' });",
+    description: 'Strip RUN_STATE_RUNNING protection specifically (even while keeping RUN_STATE_CANCELLING)',
+  },
+  {
+    id: 'M22',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: 'function isCleanupSeedCandidate(c) {\n  const tags = getConversationTags(c);',
+    replacement: 'function isCleanupSeedCandidate(c) {\n  return true;\n  const tags = getConversationTags(c);',
+    description: 'Strip ordinary non-handoff conversation filter in isCleanupSeedCandidate',
+  },
+  {
+    id: 'M23',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: "if (!projectId && !allProjects) {\n    throw new Error('Refusing to run cleanup across all projects without projectId. Pass --project-id <id> or --all-projects.');\n  }",
+    replacement: '/* M23: stripped cross-project cleanup guard */',
+    description: 'Strip missing-projectId cross-project cleanup hard guard in runCleanup',
+  },
+  {
+    id: 'M24',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'baton-pass safety',
+    target: 'if (effOldAnnotations.archived) {\n          delete effOldAnnotations.archived;',
+    replacement: 'if (false && effOldAnnotations.archived) {\n          delete effOldAnnotations.archived;',
+    description: 'Archive source window even after pinning new window failed (baton-drop guard)',
+  },
+  {
+    id: 'M25',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: 'if (getConversationRootTag(conv) || Boolean(extractSummaryConversationRef(conv))) continue;',
+    replacement: '/* M25: stripped Edge C lineage exclusion */',
+    description: 'Allow Edge C title fallback to merge distinct handoff-root chains or unresolved parent refs',
+  },
+  {
+    id: 'M26',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'baton-pass safety',
+    target: "const sourceConvId = String(contract.source?.conversationId || '').trim() || null;",
+    replacement: "const sourceConvId = String(contract.source?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;",
+    description: 'Fall back to env.ANTIGRAVITY_CONVERSATION_ID for source baton-pass mutations (cross-window corruption)',
+  },
+  {
+    id: 'M27',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: 'if (projectId && !allProjects && c?.metadata?.projectId !== projectId) continue;',
+    replacement: '/* M27: stripped client-side projectId defense */',
+    description: 'Strip client-side cross-project filtering defense in runCleanup',
+  },
+  {
+    id: 'M28',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'runCleanup safety gates',
+    target: '  const m =\n    sum.match(CLEANUP_SUMMARY_SEED_RE) ||\n    sum.match(/(?:源会话[：:]|首步(?:硬门禁|接班)[\\s\\S]{0,80})\\s*conversation:\\/\\/([a-f0-9-]{8,})/i);',
+    replacement: '  const m = sum.match(/conversation:\\/\\/([a-f0-9-]{8,})/i);',
+    description: 'Revert extractSummaryConversationRef to bare conversation:// regex (pulls casual ordinary refs from Hop-0)',
   },
 ]);
 
@@ -270,7 +370,15 @@ function runCoverageAndHermeticGate() {
   try {
     writeFileSync(
       join(hermDir, 'config.json'),
-      JSON.stringify({ enabled: false, remindCard: false, threshold: 99, remindEvery: 0, preCompactionTokens: 0 }),
+      JSON.stringify({
+        enabled: false,
+        remindCard: false,
+        threshold: 99,
+        remindEvery: 0,
+        preCompactionTokens: 0,
+        pinLatestOnLaunch: false,
+        archiveOldOnLaunch: true,
+      }),
       'utf8',
     );
     const poisonedEnv = {
@@ -278,7 +386,10 @@ function runCoverageAndHermeticGate() {
       SESSION_HANDOFF_ENABLED: 'false',
       SESSION_HANDOFF_REMIND_CARD: 'false',
       SESSION_HANDOFF_THRESHOLD: '99',
+      SESSION_HANDOFF_REMIND_EVERY: '0',
       SESSION_HANDOFF_PRE_COMPACTION_TOKENS: '0',
+      SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH: 'false',
+      SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'true',
       ANTIGRAVITY_CONVERSATION_ID: 'poison-host-conv',
       ANTIGRAVITY_PROJECT_ID: 'poison-host-proj',
       ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
@@ -325,7 +436,7 @@ function runSingleMutant(mutant) {
     const started = Date.now();
     const dir = clonePlugin(`sh-mut-${mutant.id}-`);
     const cleanup = () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
     };
 
     try {
@@ -367,7 +478,9 @@ function runSingleMutant(mutant) {
       child.on('close', (code) => {
         clearTimeout(timer);
         cleanup();
-        const status = timedOut ? 'TIMEOUT' : code !== 0 ? 'KILLED' : 'SURVIVED';
+        const testsRunM = out.match(/ℹ tests (\d+)/);
+        const zeroTests = testsRunM && Number(testsRunM[1]) === 0;
+        const status = timedOut ? 'TIMEOUT' : zeroTests ? 'ZERO_TESTS' : code !== 0 ? 'KILLED' : 'SURVIVED';
         const failLine = out.split(/\r?\n/).find((l) => l.includes('✖'))?.trim() || '';
         resolvePromise({
           id: mutant.id,

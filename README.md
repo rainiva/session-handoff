@@ -11,7 +11,7 @@
 1. **压缩不失忆**：长任务发生上下文压缩时，自动把「置顶关键拍板/排雷」和「尚未勾销的任务清单」立即回注给 AI，已完成波次自动折叠省上下文。
 2. **尾步防“假收官”**：如果压缩恰好发生在回答末尾导致 AI 漏掉后续步骤停了下来，会自动温和拉回续跑一次（等子代理、用户主动取消或已续跑过绝不打扰）。
 3. **无痛换新窗口**：在首次压缩前（默认 ~380K tokens）和压缩达阈值（默认 3 轮）时，在回答末尾给出不消耗模型 token 的提示条；回复 **「交接」** 即可自动生成带真实 Git 基线、实跑测试结果与 `[STALE]` 过期标记的交接文档。
-4. **防降级一键建窗 + 增量接班**：经你确认后可一键在同项目打开新窗口，强制继承当前真实模型（绝不静默降级为 `flash`）；新窗口执行单条 `resume` 命令即可核对仓库/分支安全、汇报交接期间的新增提交与目标文件变动，并自动承接未完成总账。
+4. **防降级一键建窗 + 置顶权杖接力**：经你确认后可一键在同项目打开新窗口，强制继承当前真实模型（绝不静默降级为 `flash`）与侧边栏分组；新窗自动命名 `▶#N <slug> · <主题>` 并置顶，旧窗自动改名 `✓#<N-1>` 并取消置顶（默认不自动归档，保护你还没来得及读的旧波次汇报）；等扫完未读，一句「清理旧的交接窗口」即可两步确认安全批量归档旧窗。
 
 ---
 
@@ -66,8 +66,22 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs"
 | :--- | :--- |
 | 整理当前进度并换新窗口 | `交接` / `把当前进度整理成交接文档，准备在新窗口继续` |
 | 体检当前窗口健康状态（4 维指标） | `检查当前会话已压缩多少轮并评估是否需要交接` |
+| 批量归档堆积的旧交接窗（两步预览确认） | `清理旧的交接窗口` |
 | 仅关闭当前窗口的交接提示条 | `静音交接`（不影响多波次总账的压缩防失忆保护） |
 | 调整全局提醒阈值 | `把长会话交接提醒的压缩阈值改成 4 轮` |
+
+### 4. 多波次交接后的侧边栏视觉分层
+置顶区永远只保留每条长任务**唯一的最新活跃窗口**，下方未读区无损保留你还没看过的旧波次（且带 `✓#` 清晰退场标记）：
+
+```text
+置顶区（唯一活跃 HEAD，绝不点错）:
+  ▶#4 egl-s3 · Wave 2 C++
+  ▶#5 test · Dead Code And
+
+未读区（未读旧汇报零丢失，看完随时说「清理旧的交接窗口」归档）:
+  ✓#3 egl-s2 · Wave 2 C++   ●
+  ✓#2 egl-s1 · Wave 2 C++   ●
+```
 
 ---
 
@@ -89,7 +103,9 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs"
   "remindCard": true,
   "threshold": 3,
   "remindEvery": 2,
-  "preCompactionTokens": 380000
+  "preCompactionTokens": 380000,
+  "pinLatestOnLaunch": true,
+  "archiveOldOnLaunch": false
 }
 ```
 
@@ -100,13 +116,15 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs"
 | `threshold` | `3` | `SESSION_HANDOFF_THRESHOLD` | 首次弹出交接提醒的压缩轮次阈值 |
 | `remindEvery` | `2` | `SESSION_HANDOFF_REMIND_EVERY` | 首次提醒后每新增多少轮再提醒一次（`0` 表示每会话仅提醒 1 次） |
 | `preCompactionTokens` | `380000` | `SESSION_HANDOFF_PRE_COMPACTION_TOKENS` | 0 压缩时首次压缩前 1 次预告的水位阈值（`0` 关闭） |
+| `pinLatestOnLaunch` | `true` | `SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH` | 一键建新窗成功后自动置顶新窗并取消旧窗置顶 |
+| `archiveOldOnLaunch` | `false` | `SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH` | 建新窗后自动归档旧窗（默认 `false` 保护未读；托管夜跑可设为 `true`） |
 
 ---
 
 ## 进阶与开发者文档
 
 <details>
-<summary><strong>点击展开：架构原理、CLI 速查与测试质量门禁（覆盖率 + 18 项变异杀伤力）</strong></summary>
+<summary><strong>点击展开：架构原理、CLI 速查与测试质量门禁（覆盖率 + 28 项变异杀伤力）</strong></summary>
 
 ### 架构流程
 
@@ -131,19 +149,20 @@ flowchart LR
 3. **证据驱动确定性 CLI（[`scripts/handoff.mjs`](scripts/handoff.mjs)）**：
    - `collect [--cwd <dir>] [--slug <topic>] [--out <path>]`：直采 Git 基线与轻量脏文件哈希、从 `transcript.jsonl` 抽取实跑验证命令（支持双层引号参数、真实 `<SYSTEM_MESSAGE>` 多任务打包解析与自动 `[STALE]` 过期检测）、踩坑→修通线索、`transcript_full.jsonl` 一手 `CHECKPOINT` 行号坐标及去噪用户诉求时间线；
    - `resume <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]`：兼容 v2/v3 交接单，仅对错仓（同仓 linked worktree 通过 `git-common-dir` 放行）与切分支做 `exit 2` 硬拦截；对并行提交与原地改写非阻断输出增量与目标文件保鲜告警，并无损承接总账；
-   - `launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo]`：只读 preflight 校验后透传 `projectId`/`environmentId`、多跳标题与真实 `model` 调用 `CreateConversation`；
+   - `launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-baton]`：只读 preflight 校验后透传 `projectId`/`environmentId`、`handoff-root:` 血缘标签、前置 `▶#N` 短标题与真实 `model` 调用 `CreateConversation`，建窗成功后执行顺序安全“置顶/改名/分组权杖接力”；
+   - `cleanup [--apply] [--project-id <id>] [--all-projects]`：默认只读预览（缺失 `projectId` 硬拦截），按血缘 tag + `summary` 唯一父边迭代回溯分组，强制保留普通对话、每条链 HEAD、运行中/当前/星标/单窗会话，`--apply` 后一键归档旧交接窗；
    - `status` / `mute [--off]` / `prompt <handoff-file>`：4 维健康体检、按会话静音开关、导出两步启动词。
 
 ### 运行测试与质量自证门禁
 
 ```powershell
-# 日常单测回归（25 项全密封测试，不依赖宿主 config.json 与环境变量）
+# 日常单测回归（全密封测试，不依赖宿主 config.json 与环境变量）
 node --test --test-timeout=30000 .\tests\compact-watch.test.mjs .\tests\handoff-kit.test.mjs
 
 # 确定性测试质量自证门禁：
-# 1. 生产代码 LCOV 覆盖率硬门槛（仅计 scripts/*：compact-watch.cjs ≥96%/90%/98%，handoff.mjs ≥92%/81%/95%）
-# 2. 隔离副本 config.json + 恶意环境变量双毒化密封自检
-# 3. 18 项语义变异体隔离并发杀伤力验证（要求 18/18 = 100% KILLED，输出精确击杀用例）
+# 1. 生产代码 LCOV 覆盖率硬门槛（仅计 scripts/*）
+# 2. 隔离副本 config.json + 恶意环境变量全量 7 项双毒化密封自检
+# 3. 28 项语义变异体隔离并发杀伤力验证（要求 28/28 = 100% KILLED，输出精确击杀用例）
 node .\scripts\test-quality.mjs
 ```
 

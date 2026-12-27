@@ -1,10 +1,10 @@
 ---
 name: session-handoff
 description: >-
-  当长会话上下文压缩过多、用户回复「交接」或要求「写交接文档并在新窗口继续」「检查压缩轮次」「静音交接」时执行确定性证据驱动交接：通过脚本直采真实 Git、日志实跑验证命令与自动过期标记、一手 CHECKPOINT 坐标、置顶排雷与未完成总账，新窗口单步增量接班（resume），并可在用户确认后防降级一键建窗。
+  当长会话上下文压缩过多、用户回复「交接」或要求「写交接文档并在新窗口继续」「检查压缩轮次」「静音交接」「清理旧的交接窗口」时执行确定性证据驱动交接与旧窗归档：通过脚本直采真实 Git、日志实跑验证命令与自动过期标记、一手 CHECKPOINT 坐标、置顶排雷与未完成总账，新窗口单步增量接班（resume），并可在用户确认后防降级一键建窗与两步确认归档旧窗（cleanup）。
 ---
 
-# 长会话确定性证据交接（Session Handoff v3.0）
+# 长会话确定性证据交接（Session Handoff v3.1）
 
 > 统一脚本入口：`$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs`
 > 配套双钩子：`PostInvocation`（压缩即时回注总账与置顶排雷 + 回合结束可选 0-token 交接提示条）+ `Stop`（基于 `fullyIdle` / `continuationActive` 自动拦死尾步假收官，零重复解析、零盲跑，自动跳过子代理）。
@@ -23,7 +23,7 @@ description: >-
 ### 场景 A：检查状态 / 静音当前窗口 / 改全局配置
 - **评估窗口健康状态**：运行 `node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" status`，按输出如实汇报 4 维体检（实时 token 水位、压缩轮次、总步数/实质回合数、热点返工文件与失败摩擦）与建议。
 - **仅静音当前窗口**（如用户说「静音交接」）：运行 `node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" mute`（恢复加 `--off`）。
-- **改全局配置**：编辑 `$HOME/.gemini/config/plugins/session-handoff/config.json`（`enabled`、`remindCard`、`threshold`、`remindEvery`、`preCompactionTokens`）。
+- **改全局配置**：编辑 `$HOME/.gemini/config/plugins/session-handoff/config.json`（`enabled`、`remindCard`、`threshold`、`remindEvery`、`preCompactionTokens`、`pinLatestOnLaunch`、`archiveOldOnLaunch`）。
 
 ### 场景 B：执行无损证据交接（用户回复「交接」或主动要求交接）
 
@@ -52,10 +52,23 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" collect 
    - **在同项目一键开新窗**：明确告知将继承的真实模型 ID（`source.model`）与项目 ID，询问是否执行一键建窗。
 
 #### 第 4 步：仅在用户明确点头后一键建窗
-用户确认后运行（脚本内置只读 preflight，强制检查 0 残留 `TODO`、仓库/分支一致、显式 `model` 与 `projectId`，绝不静默降级为 `flash` 且不触发写盘副作用）：
+用户确认后运行（脚本内置只读 preflight，强制检查 0 残留 `TODO`、仓库/分支一致、显式 `model` 与 `projectId`，绝不静默降级为 `flash`；建窗成功后自动执行“置顶权杖接力”：新窗命名 `▶#N <slug> · <baseTitle>` 并置顶 + 继承分组，旧窗自动改名 `✓#<N-1>` 并取消置顶；默认 `archiveOldOnLaunch=false` 保护未读旧窗，加 `--archive-old` 会立刻把旧窗移出侧边栏，执行前需向用户明示）：
 
 ```powershell
 node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" launch "<handoffPath>"
 ```
 
 若沙箱拦截本地 `ConversationService` 端口，告知用户或仅将该命令放行后执行，并交付返回的新会话链接 `conversation://<id>`。
+
+### 场景 C：清理堆积的旧交接窗口（用户说「清理旧的交接窗口」）
+> **红线**：必须在**主会话直接执行**（严禁委派子代理，避免 `ANTIGRAVITY_CONVERSATION_ID` 偏差），且强制“先预览、经用户确认后再 `--apply`”。
+
+1. **只读预览**（默认仅扫描当前项目，缺失 `projectId` 硬拦截；绝不触碰普通对话、运行中窗口、当前窗口、星标收藏窗及每条链最新 HEAD）：
+   ```powershell
+   node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" cleanup
+   ```
+   将每条交接链的“保留 HEAD”与“待归档旧窗”清单简洁呈现给用户（归档仅设置 `archived: true, pinned: false`，不删除任何数据）。
+2. **用户明确确认后执行归档**（跨全部项目才加 `--all-projects`）：
+   ```powershell
+   node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" cleanup --apply
+   ```

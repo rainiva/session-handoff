@@ -29,7 +29,13 @@ const MAX_LINEAGE_HOPS = 8;
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run', 'allow-no-project', 'off', 'force', 'no-adopt', 'skip-preflight', 'allow-todo', 'allow-unignored', 'help',
+  'no-baton', 'no-pin', 'archive-old', 'no-archive-old', 'apply', 'all-projects',
 ]);
+const HANDOFF_HOP_PREFIX_RE = /^([▶✓])#(\d+)\s+(.*)$/;
+const LEGACY_HANDOFF_PREFIX_RE = /^(?:\[交接\]|\[已交接(?:#(\d+))?\])\s+(.*)$/;
+const SLUG_LIKE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const CLEANUP_SUMMARY_SEED_RE = /请接管上一窗口(?:的未完成工作)?[（(](?:源会话：)?conversation:\/\/([a-f0-9-]{8,})/i;
+const MAX_CLEANUP_PAGES = 10;
 const LOW_SIGNAL_ACK_RE =
   /^(?:批准|可以|好|好的|确认|继续|行|收到|通过|同意|明白|没问题|ok|okay|yes|y|lgtm|go|proceed|continue|\d{1,2}|[a-dA-D]|选\s*[a-dA-D1-4]|用\s*[1-4](?:[,，、\s]+[1-4])*|方案\s*[a-dA-D1-4]|就按这个(?:吧)?|按这个来(?:吧)?)$/i;
 const READONLY_SINGLE_CMD_RE =
@@ -73,7 +79,7 @@ function parseArgs(argv) {
     if (eq !== -1) {
       const k = token.slice(2, eq);
       const v = token.slice(eq + 1);
-      flags[k] = BOOLEAN_FLAGS.has(k) ? !['0', 'false', 'no', 'off'].includes(v.toLowerCase()) : v;
+      flags[k] = BOOLEAN_FLAGS.has(k) ? !['', '0', 'false', 'no', 'off'].includes(v.trim().toLowerCase()) : v;
     } else {
       const k = token.slice(2);
       if (BOOLEAN_FLAGS.has(k)) flags[k] = true;
@@ -265,9 +271,86 @@ const isLowSignalUserTurn = (excerpt) => {
   return !c || LOW_SIGNAL_ACK_RE.test(c) || compactWatch.isDirectHandoffCommand(c) || compactWatch.isMuteCommand(c);
 };
 
+function parseHandoffTitle(rawTitle, knownSlug = null, lineageRootTitle = null) {
+  const clean = String(rawTitle || '').trim();
+  if (!clean) return { kind: 'plain', hop: null, slug: null, baseTitle: '' };
+
+  const hopM = clean.match(HANDOFF_HOP_PREFIX_RE);
+  if (hopM) {
+    const kind = hopM[1] === '▶' ? 'active' : 'handed_off';
+    const hop = Number(hopM[2]);
+    const rest = hopM[3].trim();
+    if (hop === 0) return { kind, hop: 0, slug: null, baseTitle: rest };
+    if (lineageRootTitle && rest === lineageRootTitle) {
+      return { kind, hop, slug: null, baseTitle: lineageRootTitle };
+    }
+    if (lineageRootTitle && rest.endsWith(` · ${lineageRootTitle}`)) {
+      const slug = rest.slice(0, rest.length - (` · ${lineageRootTitle}`).length).trim() || null;
+      return { kind, hop, slug, baseTitle: lineageRootTitle };
+    }
+    const sep = rest.indexOf(' · ');
+    if (sep !== -1) {
+      const left = rest.slice(0, sep).trim();
+      const right = rest.slice(sep + 3).trim();
+      if (right && ((knownSlug && left === knownSlug) || SLUG_LIKE_RE.test(left))) {
+        return { kind, hop, slug: left, baseTitle: right };
+      }
+    }
+    return { kind, hop, slug: null, baseTitle: rest };
+  }
+
+  const legM = clean.match(LEGACY_HANDOFF_PREFIX_RE);
+  if (legM) {
+    const hop = legM[1] ? Number(legM[1]) : null;
+    const rest = legM[2].trim();
+    if (lineageRootTitle && rest.startsWith(`${lineageRootTitle} · `)) {
+      const slug = rest.slice(lineageRootTitle.length + 3).trim() || null;
+      return { kind: 'legacy', hop, slug, baseTitle: lineageRootTitle };
+    }
+    const sep = rest.lastIndexOf(' · ');
+    if (sep !== -1) {
+      const left = rest.slice(0, sep).trim();
+      const right = rest.slice(sep + 3).trim();
+      if (left && ((knownSlug && right === knownSlug) || SLUG_LIKE_RE.test(right))) {
+        return { kind: 'legacy', hop, slug: right, baseTitle: left };
+      }
+    }
+    return { kind: 'legacy', hop, slug: null, baseTitle: rest };
+  }
+
+  return { kind: 'plain', hop: null, slug: null, baseTitle: clean };
+}
+
+function formatActiveHandoffTitle({ nextHop, slug, baseTitle, explicitTitle }) {
+  const exp = String(explicitTitle || '').trim();
+  if (exp) {
+    if (/^▶#\d+\s+\S/.test(exp)) return exp.replace(/^(▶#\d+\s+)(?:\[交接\]\s+)+/, '$1');
+    const stripped = exp.replace(/^(?:(?:[▶✓]#\d+|\[交接\]|\[已交接(?:#\d+)?\])\s+)+/, '').trim();
+    return `▶#${nextHop} ${stripped || 'Handoff continuation'}`;
+  }
+  const cleanBase = String(baseTitle || '').trim();
+  const cleanSlug = String(slug || '').trim();
+  if (cleanSlug && cleanBase) return `▶#${nextHop} ${cleanSlug} · ${cleanBase}`;
+  if (cleanSlug) return `▶#${nextHop} ${cleanSlug}`;
+  return `▶#${nextHop} ${cleanBase || 'Handoff continuation'}`;
+}
+
+function formatHandedOffSourceTitle(liveAnnTitle, { currentHop, knownSlug = null, lineageRootTitle = null }) {
+  const clean = String(liveAnnTitle || '').trim();
+  if (!clean) return null;
+  const p = parseHandoffTitle(clean, knownSlug, lineageRootTitle);
+  if (p.kind === 'handed_off') return clean;
+  if (p.kind === 'active') return clean.replace(/^▶/, '✓');
+  if (p.kind === 'legacy') {
+    const h = p.hop ?? currentHop;
+    return p.slug ? `✓#${h} ${p.slug} · ${p.baseTitle}` : `✓#${h} ${p.baseTitle}`;
+  }
+  return `✓#${currentHop} ${p.baseTitle}`;
+}
+
 function extractParentHandoffFromTurn0(rawContent) {
   const text = String(rawContent || '');
-  if (!/首步硬门禁|首步接班|请接管上一窗口的未完成工作|handoff\.mjs"?\s+(?:verify|resume)\s+"/.test(text)) return null;
+  if (!/首步硬门禁|首步接班|请接管上一窗口(?:的未完成工作|[（(])|handoff\.mjs"?\s+(?:verify|resume)\s+"/.test(text)) return null;
   const pathM = text.match(/handoff\.mjs"?\s+(?:verify|resume)\s+"([^"]+)"/) || text.match(/完整阅读交接文档：`([^`]+)`/);
   const convM = text.match(/conversation:\/\/([a-zA-Z0-9-]+)/);
   if (!pathM && !convM) return null;
@@ -282,8 +365,10 @@ function resolveHandoffLineage(firstTurnRaw) {
     parentHandoffPath: det.parentHandoffPath,
     parentConversationId: det.parentConversationId,
     parentHeadSha: null,
+    rootHeadSha: null,
     rootConversationId: det.parentConversationId,
     rootGoal: null,
+    rootTitle: null,
     ancestors: det.parentHandoffPath ? [det.parentHandoffPath] : [],
   };
   if (det.parentHandoffPath && existsSync(det.parentHandoffPath)) {
@@ -294,11 +379,15 @@ function resolveHandoffLineage(firstTurnRaw) {
       if (pc.lineage && typeof pc.lineage === 'object') {
         lineage.hop = (Number(pc.lineage.hop) || 1) + 1;
         lineage.rootConversationId = pc.lineage.rootConversationId || pc.source?.conversationId || lineage.rootConversationId;
+        lineage.rootHeadSha = pc.lineage.rootHeadSha || pc.workspace?.headSha || null;
         lineage.rootGoal = pc.lineage.rootGoal || null;
+        lineage.rootTitle = pc.lineage.rootTitle || pc.source?.baseTitle || null;
         lineage.ancestors = [...(Array.isArray(pc.lineage.ancestors) ? pc.lineage.ancestors : []), det.parentHandoffPath].slice(-MAX_LINEAGE_HOPS);
       } else {
         lineage.rootConversationId = pc.source?.conversationId || lineage.rootConversationId;
+        lineage.rootHeadSha = pc.workspace?.headSha || null;
         lineage.rootGoal = pc.source?.rootGoal || (parentMd.match(/^- `\[step 0\]` (.+)$/m)?.[1]?.trim() ?? null);
+        lineage.rootTitle = pc.source?.baseTitle || (pc.source?.title ? parseHandoffTitle(pc.source.title, pc.source.slug || null).baseTitle : null) || null;
       }
     } catch {}
   }
@@ -716,17 +805,25 @@ function resolveOutputPath(gitSnapshot, ctx, flags = {}, now = new Date()) {
   throw new Error('Unable to determine a git-ignored output path: pass --out <ignored-path> or --artifact-dir.');
 }
 
+async function callConversationService(method, body, env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 10000) {
+  const { ANTIGRAVITY_LS_ADDRESS: addr, ANTIGRAVITY_CSRF_TOKEN: csrf } = env;
+  if (!addr || !csrf) throw new Error(`ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required to call ${method}.`);
+  const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${method} failed with HTTP ${res.status}: ${text}`);
+  return text ? JSON.parse(text) : {};
+}
+
 async function fetchConversationMetadata(conversationId, env = process.env, fetchImpl = globalThis.fetch) {
   const { ANTIGRAVITY_LS_ADDRESS: addr, ANTIGRAVITY_CSRF_TOKEN: csrf } = env;
   if (!addr || !csrf || !conversationId || typeof fetchImpl !== 'function') return null;
   try {
-    const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/GetConversation`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf },
-      body: JSON.stringify({ conversationId }),
-      signal: AbortSignal.timeout(3000),
-    });
-    return res.ok ? await res.json() : null;
+    return await callConversationService('GetConversation', { conversationId }, env, fetchImpl, 3000);
   } catch {
     return null;
   }
@@ -964,6 +1061,11 @@ export async function runCollect(flags = {}, env = process.env, deps = {}) {
   const ledgerInfo = readSessionLedger(ctx);
   const convInfo = await fetchConversationMetadata(ctx.conversationId, env, deps.fetch);
   const slug = sanitizeSlug(flags.slug) || null;
+  const annTitle = String(convInfo?.annotations?.title || '').trim();
+  const sumTitle = String(convInfo?.state?.summary || '').trim();
+  const safeSummaryTitle = sumTitle && sumTitle.length <= 120 && !CLEANUP_SUMMARY_SEED_RE.test(sumTitle) ? sumTitle : '';
+  const sourceTitle = annTitle || safeSummaryTitle || null;
+  const parsedSourceTitle = parseHandoffTitle(sourceTitle, slug, transcript.lineage?.rootTitle || null);
 
   const contract = {
     schemaVersion: 3,
@@ -975,7 +1077,8 @@ export async function runCollect(flags = {}, env = process.env, deps = {}) {
       model: String(flags.model || transcript.model || '').trim() || null,
       projectId: convInfo?.metadata?.projectId || ctx.projectId || null,
       environmentId: convInfo?.metadata?.environmentId || null,
-      title: String(convInfo?.annotations?.title || '').trim() || String(convInfo?.state?.summary || '').trim() || null,
+      title: sourceTitle,
+      baseTitle: parsedSourceTitle.baseTitle || null,
       slug,
       rootGoal: transcript.rootGoal,
       compactions: transcript.compactions,
@@ -1203,51 +1306,375 @@ export async function runLaunch(handoffPath, flags = {}, env = process.env, deps
     contract = parseHandoffContract(readFileSync(absPath, 'utf8'));
   }
 
+  const config = compactWatch.loadConfig(undefined, env);
   const fetchImpl = deps.fetch ?? globalThis.fetch;
-  const convInfo = await fetchConversationMetadata(contract.source?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID, env, fetchImpl);
+  // Strictly bind baton-pass & source metadata lookup to contract.source.conversationId (never fall back to env.ANTIGRAVITY_CONVERSATION_ID for source mutations).
+  const sourceConvId = String(contract.source?.conversationId || '').trim() || null;
+  const sourceConvInfo = sourceConvId ? await fetchConversationMetadata(sourceConvId, env, fetchImpl) : null;
+  const convInfo = sourceConvInfo || (env.ANTIGRAVITY_CONVERSATION_ID ? await fetchConversationMetadata(env.ANTIGRAVITY_CONVERSATION_ID, env, fetchImpl) : null);
+
   const model = String(flags.model || contract.source?.model || '').trim();
   if (!model) throw new Error('Refusing to launch conversation without an explicit model ID (ConversationService defaults to "flash"). Pass --model <id>.');
 
-  const projectId = String(flags['project-id'] || convInfo?.metadata?.projectId || contract.source?.projectId || env.ANTIGRAVITY_PROJECT_ID || '').trim();
+  const projectId = String(flags['project-id'] || sourceConvInfo?.metadata?.projectId || contract.source?.projectId || convInfo?.metadata?.projectId || env.ANTIGRAVITY_PROJECT_ID || '').trim();
   if (!projectId && !flags['allow-no-project']) throw new Error('Refusing to launch conversation without projectId. Pass --project-id <id> or --allow-no-project.');
-  const environmentId = String(flags['environment-id'] || convInfo?.metadata?.environmentId || contract.source?.environmentId || '').trim();
+  const environmentId = String(flags['environment-id'] || sourceConvInfo?.metadata?.environmentId || contract.source?.environmentId || convInfo?.metadata?.environmentId || '').trim();
   const promptText = flags['prompt-file'] ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8').trim() : buildStartupPrompt(absPath, contract);
 
-  const inherited = String(contract.source?.title || convInfo?.annotations?.title || convInfo?.state?.summary || '').trim();
+  const liveAnnTitle = String(sourceConvInfo?.annotations?.title || '').trim() || null;
+  const refTitle = liveAnnTitle || String(contract.source?.title || '').trim() || null;
   const slug = String(contract.source?.slug || '').trim();
-  let title;
-  if (flags.title) {
-    const c = String(flags.title).trim();
-    title = c.startsWith('[交接]') ? c : `[交接] ${c}`;
-  } else if (inherited && inherited.startsWith('[交接]') && slug) {
-    title = `[交接] ${inherited.replace(/^\[交接\]\s*/, '').replace(/\s*·\s*[^·]+$/, '')} · ${slug}`;
-  } else if (inherited) {
-    title = inherited.startsWith('[交接]') ? inherited : `[交接] ${inherited}`;
-  } else {
-    title = slug ? `[交接] ${slug}` : '[交接] Handoff continuation';
-  }
+  const lineageRootTitle = contract.lineage?.rootTitle || null;
+  const parsedRef = parseHandoffTitle(refTitle, slug || null, lineageRootTitle);
+  const currentHop = Math.max(Number(contract.lineage?.hop) || 0, parsedRef.hop ?? 0);
+  const nextHop = currentHop + 1;
+  const baseTitle = parsedRef.baseTitle || String(contract.source?.baseTitle || '').trim();
+  const title = formatActiveHandoffTitle({ nextHop, slug, baseTitle, explicitTitle: flags.title });
 
-  const requestBody = { title, model, tags: ['handoff'], prompt: [{ text: promptText }] };
+  const rootId = String(contract.lineage?.rootConversationId || sourceConvId || '').trim() || null;
+  const tags = rootId ? ['handoff', `handoff-root:${rootId}`] : ['handoff'];
+  const requestBody = { title, model, tags, prompt: [{ text: promptText }] };
   if (projectId) requestBody.projectId = projectId;
   if (environmentId && projectId) requestBody.environmentId = environmentId;
 
-  if (flags['dry-run']) {
-    return { dryRun: true, endpoint: `http://${env.ANTIGRAVITY_LS_ADDRESS || '<ANTIGRAVITY_LS_ADDRESS>'}/product.v1.ConversationService/CreateConversation`, requestBody };
-  }
-  const { ANTIGRAVITY_LS_ADDRESS: addr, ANTIGRAVITY_CSRF_TOKEN: csrf } = env;
-  if (!addr || !csrf) throw new Error('ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required to call CreateConversation.');
+  const skipBaton = Boolean(flags['no-baton']);
+  const shouldPinNew = !skipBaton && !flags['no-pin'] && config.pinLatestOnLaunch;
+  const shouldArchiveOld = !skipBaton && (flags['archive-old'] !== undefined ? Boolean(flags['archive-old']) : flags['no-archive-old'] ? false : config.archiveOldOnLaunch);
+  const groupId = !skipBaton ? String(sourceConvInfo?.annotations?.conversationGroupId || '').trim() || null : null;
+  const newAnnotations = {
+    ...(shouldPinNew ? { pinned: true } : {}),
+    ...(groupId ? { conversationGroupId: groupId } : {}),
+  };
+  const oldRenamedTitle = !skipBaton ? formatHandedOffSourceTitle(liveAnnTitle, { currentHop, knownSlug: slug || null, lineageRootTitle }) : null;
+  const rawOldAnnotations =
+    !skipBaton && sourceConvId
+      ? {
+          ...(oldRenamedTitle ? { title: oldRenamedTitle } : {}),
+          ...(shouldPinNew || shouldArchiveOld ? { pinned: false } : {}),
+          ...(shouldArchiveOld ? { archived: true } : {}),
+        }
+      : null;
+  const oldAnnotations = rawOldAnnotations && Object.keys(rawOldAnnotations).length ? rawOldAnnotations : null;
+  const batonPassPlan = {
+    enabled: !skipBaton,
+    sourceConversationId: sourceConvId,
+    newAnnotations: Object.keys(newAnnotations).length ? newAnnotations : null,
+    oldAnnotations,
+  };
 
-  const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf },
-    body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(10000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`CreateConversation failed with HTTP ${res.status}: ${text}`);
-  const data = JSON.parse(text);
+  if (flags['dry-run']) {
+    return {
+      dryRun: true,
+      endpoint: `http://${env.ANTIGRAVITY_LS_ADDRESS || '<ANTIGRAVITY_LS_ADDRESS>'}/product.v1.ConversationService/CreateConversation`,
+      requestBody,
+      batonPassPlan,
+    };
+  }
+
+  const data = await callConversationService('CreateConversation', requestBody, env, fetchImpl, 10000);
   const newId = data?.conversation?.id || data?.id || null;
-  return { dryRun: false, conversationId: newId, conversationLink: newId ? `conversation://${newId}` : null, model, projectId: projectId || null, environmentId: environmentId || null, response: data };
+
+  const batonPass = { enabled: !skipBaton, newUpdated: false, oldUpdated: false, oldArchived: false, warnings: [] };
+  if (!skipBaton && newId) {
+    let pinNewFailed = false;
+    if (Object.keys(newAnnotations).length > 0) {
+      try {
+        await callConversationService('UpdateConversation', { conversationId: newId, annotations: newAnnotations }, env, fetchImpl, 5000);
+        batonPass.newUpdated = true;
+      } catch (err) {
+        if (shouldPinNew) pinNewFailed = true;
+        batonPass.warnings.push(`Failed to update new window (${newId}): ${err.message}`);
+      }
+    }
+    if (!sourceConvId) {
+      batonPass.warnings.push('Skipped source window baton pass: contract.source.conversationId is missing.');
+    } else if (sourceConvId !== newId && oldAnnotations) {
+      const effOldAnnotations = { ...oldAnnotations };
+      if (pinNewFailed) {
+        if (effOldAnnotations.archived) {
+          delete effOldAnnotations.archived;
+          batonPass.warnings.push('Skipped archiving source conversation because pinning new window failed.');
+        }
+        if (effOldAnnotations.pinned === false) {
+          delete effOldAnnotations.pinned;
+          batonPass.warnings.push('Skipped unpinning source conversation because pinning new window failed.');
+        }
+      }
+      if (Object.keys(effOldAnnotations).length > 0) {
+        try {
+          await callConversationService('UpdateConversation', { conversationId: sourceConvId, annotations: effOldAnnotations }, env, fetchImpl, 5000);
+          batonPass.oldUpdated = true;
+          batonPass.oldArchived = Boolean(effOldAnnotations.archived);
+        } catch (err) {
+          batonPass.warnings.push(`Failed to update source window (${sourceConvId}): ${err.message}`);
+        }
+      }
+    }
+  }
+
+  return {
+    dryRun: false,
+    conversationId: newId,
+    conversationLink: newId ? `conversation://${newId}` : null,
+    title,
+    model,
+    projectId: projectId || null,
+    environmentId: environmentId || null,
+    batonPass,
+    response: data,
+  };
+}
+
+function getConversationTags(c) {
+  return [...(Array.isArray(c?.metadata?.tags) ? c.metadata.tags : []), ...(Array.isArray(c?.annotations?.tags) ? c.annotations.tags : [])];
+}
+
+function getConversationRootTag(c) {
+  for (const t of getConversationTags(c)) {
+    if (typeof t === 'string' && t.startsWith('handoff-root:')) {
+      const id = t.slice('handoff-root:'.length).trim();
+      if (id) return id;
+    }
+  }
+  return null;
+}
+
+function getConversationDisplayTitle(c) {
+  return String(c?.annotations?.title || c?.state?.summary || '').trim();
+}
+
+function extractSummaryConversationRef(c) {
+  const sum = String(c?.state?.summary || '');
+  const m =
+    sum.match(CLEANUP_SUMMARY_SEED_RE) ||
+    sum.match(/(?:源会话[：:]|首步(?:硬门禁|接班)[\s\S]{0,80})\s*conversation:\/\/([a-f0-9-]{8,})/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function isCleanupSeedCandidate(c) {
+  const tags = getConversationTags(c);
+  if (tags.includes('handoff') || Boolean(getConversationRootTag(c))) return true;
+  const title = getConversationDisplayTitle(c);
+  if (HANDOFF_HOP_PREFIX_RE.test(title) || LEGACY_HANDOFF_PREFIX_RE.test(title)) return true;
+  return CLEANUP_SUMMARY_SEED_RE.test(String(c?.state?.summary || ''));
+}
+
+export async function runCleanup(flags = {}, env = process.env, deps = {}) {
+  const allProjects = Boolean(flags['all-projects']);
+  const projectId = String(flags['project-id'] || env.ANTIGRAVITY_PROJECT_ID || '').trim() || null;
+  if (!projectId && !allProjects) {
+    throw new Error('Refusing to run cleanup across all projects without projectId. Pass --project-id <id> or --all-projects.');
+  }
+  const apply = Boolean(flags.apply);
+  const currentConvId = String(flags['conversation-id'] || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+
+  const allConvs = [];
+  const seenIds = new Set();
+  const seenTokens = new Set();
+  const warnings = [];
+  let pageToken = '';
+  let truncated = false;
+
+  for (let page = 0; page < MAX_CLEANUP_PAGES; page += 1) {
+    const reqBody = { pageSize: 100, includeArchived: false };
+    if (projectId && !allProjects) reqBody.projectId = projectId;
+    if (pageToken) reqBody.pageToken = pageToken;
+    const resp = await callConversationService('ListConversations', reqBody, env, fetchImpl, 10000);
+    for (const c of Array.isArray(resp?.conversations) ? resp.conversations : []) {
+      if (!c?.id || seenIds.has(c.id)) continue;
+      if (projectId && !allProjects && c?.metadata?.projectId !== projectId) continue;
+      if (c?.annotations?.archived === true) continue;
+      seenIds.add(c.id);
+      allConvs.push(c);
+    }
+    const nextToken = String(resp?.nextPageToken || '').trim();
+    if (!nextToken) break;
+    if (seenTokens.has(nextToken)) {
+      warnings.push('Stopped ListConversations pagination on repeated nextPageToken.');
+      break;
+    }
+    seenTokens.add(nextToken);
+    if (page === MAX_CLEANUP_PAGES - 1) {
+      truncated = true;
+      warnings.push(`Reached pagination cap (${MAX_CLEANUP_PAGES} pages); older conversations may not be included.`);
+      break;
+    }
+    pageToken = nextToken;
+  }
+
+  const byId = new Map(allConvs.map((c) => [c.id, c]));
+  const candidateIds = new Set(allConvs.filter(isCleanupSeedCandidate).map((c) => c.id));
+  const ufParent = new Map();
+  const find = (x) => {
+    if (!ufParent.has(x)) ufParent.set(x, x);
+    let r = x;
+    while (ufParent.get(r) !== r) r = ufParent.get(r);
+    let cur = x;
+    while (ufParent.get(cur) !== r) {
+      const nxt = ufParent.get(cur);
+      ufParent.set(cur, r);
+      cur = nxt;
+    }
+    return r;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) ufParent.set(ra, rb);
+  };
+
+  const hasSuccessor = new Set();
+
+  // Edge A: exact `handoff-root:<rootId>` tag linking + exact Hop-0 root inclusion (`p.id === rootId`).
+  const byRootTag = new Map();
+  for (const cid of [...candidateIds]) {
+    const rootId = getConversationRootTag(byId.get(cid));
+    if (!rootId) continue;
+    if (!byRootTag.has(rootId)) byRootTag.set(rootId, []);
+    byRootTag.get(rootId).push(cid);
+    if (byId.has(rootId) && rootId !== cid) {
+      candidateIds.add(rootId);
+      union(cid, rootId);
+      hasSuccessor.add(rootId);
+    }
+  }
+  for (const ids of byRootTag.values()) {
+    for (let i = 1; i < ids.length; i += 1) union(ids[0], ids[i]);
+  }
+
+  // Edge B: iterative ancestor discovery via unique `conversation://<prefix>` parent reference in state.summary.
+  const expanded = new Set();
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const cid of [...candidateIds]) {
+      if (expanded.has(cid)) continue;
+      expanded.add(cid);
+      const prefix = extractSummaryConversationRef(byId.get(cid));
+      if (!prefix) continue;
+      const matches = allConvs.filter((p) => p.id !== cid && p.id.toLowerCase().startsWith(prefix));
+      if (matches.length !== 1) continue;
+      const parent = matches[0];
+      if (!candidateIds.has(parent.id)) {
+        candidateIds.add(parent.id);
+        grew = true;
+      }
+      union(cid, parent.id);
+      hasSuccessor.add(parent.id);
+    }
+  }
+
+  // Edge C (strictly restricted fallback): only unlinked singletons WITHOUT `handoff-root:` and WITHOUT explicit parent conflict.
+  const preGroups = new Map();
+  for (const cid of candidateIds) {
+    const root = find(cid);
+    if (!preGroups.has(root)) preGroups.set(root, []);
+    preGroups.get(root).push(cid);
+  }
+  const edgeCBuckets = new Map();
+  for (const members of preGroups.values()) {
+    if (members.length !== 1) continue;
+    const cid = members[0];
+    const conv = byId.get(cid);
+    if (getConversationRootTag(conv) || Boolean(extractSummaryConversationRef(conv))) continue;
+    const base = parseHandoffTitle(getConversationDisplayTitle(conv)).baseTitle.trim().toLowerCase();
+    if (base.length < 4 || base === 'handoff continuation') continue;
+    const key = `${conv.metadata?.projectId || ''}::${base}`;
+    if (!edgeCBuckets.has(key)) edgeCBuckets.set(key, []);
+    edgeCBuckets.get(key).push(cid);
+  }
+  const edgeCJoinedRoots = new Set();
+  for (const ids of edgeCBuckets.values()) {
+    if (ids.length < 2) continue;
+    for (let i = 1; i < ids.length; i += 1) union(ids[0], ids[i]);
+    edgeCJoinedRoots.add(find(ids[0]));
+  }
+
+  const finalGroups = new Map();
+  for (const cid of candidateIds) {
+    const root = find(cid);
+    if (!finalGroups.has(root)) finalGroups.set(root, []);
+    finalGroups.get(root).push(cid);
+  }
+
+  const scoreHead = (c) => {
+    const noSucc = hasSuccessor.has(c.id) ? 0 : 1;
+    const p = parseHandoffTitle(getConversationDisplayTitle(c));
+    const activeScore = p.kind === 'active' ? 2 : p.kind === 'handed_off' ? 0 : 1;
+    const hopScore = p.hop ?? -1;
+    const ts = Date.parse(c?.state?.updateTime || '') || 0;
+    return [noSucc, activeScore, hopScore, ts];
+  };
+  const compareHead = (a, b) => {
+    const sa = scoreHead(a);
+    const sb = scoreHead(b);
+    for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return sb[i] - sa[i];
+    return 0;
+  };
+
+  const chains = [];
+  const toArchive = [];
+  for (const [root, ids] of finalGroups.entries()) {
+    const members = ids.map((id) => byId.get(id)).sort(compareHead);
+    const edgeCOnly = edgeCJoinedRoots.has(root);
+    const baseLabel = parseHandoffTitle(getConversationDisplayTitle(members[0])).baseTitle || getConversationDisplayTitle(members[0]) || members[0].id;
+    const keep = [];
+    const archive = [];
+
+    if (members.length < 2) {
+      keep.push({ id: members[0].id, title: getConversationDisplayTitle(members[0]), reason: 'singleton' });
+    } else {
+      const unlinkedActiveHeads = members.filter((c) => !hasSuccessor.has(c.id) && parseHandoffTitle(getConversationDisplayTitle(c)).kind === 'active');
+      if (edgeCOnly && unlinkedActiveHeads.length >= 2) {
+        warnings.push(`Skipped title-fallback chain "${baseLabel}": multiple active ▶# heads without lineage link.`);
+        for (const c of members) keep.push({ id: c.id, title: getConversationDisplayTitle(c), reason: 'ambiguous_active_heads' });
+      } else {
+        const head = members[0];
+        for (const c of members) {
+          const title = getConversationDisplayTitle(c);
+          const runState = c?.state?.runState || '';
+          if (c.id === head.id) keep.push({ id: c.id, title, reason: 'chain_head' });
+          else if (runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') keep.push({ id: c.id, title, reason: 'running' });
+          else if (currentConvId && c.id === currentConvId) keep.push({ id: c.id, title, reason: 'current_session' });
+          else if (c?.annotations?.starred === true) keep.push({ id: c.id, title, reason: 'starred' });
+          else {
+            const item = { id: c.id, title, updateTime: c?.state?.updateTime || null, pinned: Boolean(c?.annotations?.pinned) };
+            archive.push(item);
+            toArchive.push(item);
+          }
+        }
+      }
+    }
+    chains.push({ label: baseLabel, size: members.length, keep, archive });
+  }
+
+  const archived = [];
+  const failed = [];
+  if (apply) {
+    for (const item of toArchive) {
+      try {
+        await callConversationService('UpdateConversation', { conversationId: item.id, annotations: { archived: true, pinned: false } }, env, fetchImpl, 5000);
+        archived.push(item.id);
+      } catch (err) {
+        failed.push({ id: item.id, title: item.title, error: err.message });
+      }
+    }
+  }
+
+  return {
+    ok: failed.length === 0,
+    dryRun: !apply,
+    scope: allProjects ? 'all_projects' : projectId,
+    scannedCount: allConvs.length,
+    candidateCount: candidateIds.size,
+    truncated,
+    warnings,
+    chains,
+    toArchive,
+    archived,
+    failed,
+  };
 }
 
 export function runMute(flags = {}, env = process.env) {
@@ -1323,8 +1750,14 @@ async function main() {
       return;
     }
     if (command === 'launch') {
-      if (!positional[0]) { process.stderr.write('Usage: handoff.mjs launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo]\n'); process.exitCode = 1; return; }
+      if (!positional[0]) { process.stderr.write('Usage: handoff.mjs launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-baton]\n'); process.exitCode = 1; return; }
       return void process.stdout.write(`${JSON.stringify(await runLaunch(positional[0], flags), null, 2)}\n`);
+    }
+    if (command === 'cleanup') {
+      const res = await runCleanup(flags);
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      if (!res.ok) process.exitCode = 1;
+      return;
     }
     if (command === 'mute') return void process.stdout.write(`${JSON.stringify(runMute(flags), null, 2)}\n`);
     if (command === 'status') return void process.stdout.write(`${JSON.stringify(runStatus(flags), null, 2)}\n`);
@@ -1332,7 +1765,7 @@ async function main() {
       if (!positional[0]) { process.stderr.write('Usage: handoff.mjs prompt <handoff-file>\n'); process.exitCode = 1; return; }
       return void process.stdout.write(`${buildStartupPrompt(resolve(positional[0]), parseHandoffContract(readFileSync(resolve(positional[0]), 'utf8')))}\n`);
     }
-    process.stdout.write('session-handoff deterministic CLI (v3.0)\nCommands:\n  collect [--cwd <dir>] [--slug <topic>] [--out <path>]\n  resume  <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]\n  launch  <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo]\n  prompt  <handoff-file>\n  status  [--transcript <path>] [--artifact-dir <dir>]\n  mute    [--off]\n');
+    process.stdout.write('session-handoff deterministic CLI (v3.1)\nCommands:\n  collect [--cwd <dir>] [--slug <topic>] [--out <path>]\n  resume  <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]\n  launch  <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-baton]\n  cleanup [--apply] [--project-id <id>] [--all-projects]\n  prompt  <handoff-file>\n  status  [--transcript <path>] [--artifact-dir <dir>]\n  mute    [--off]\n');
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
     process.exitCode = 1;

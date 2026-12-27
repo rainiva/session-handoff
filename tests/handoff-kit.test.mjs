@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -14,6 +14,7 @@ import {
   extractTranscriptProvenance,
   inspectHandoffBaseline,
   parseHandoffContract,
+  runCleanup,
   runCollect,
   runLaunch,
   runMute,
@@ -33,6 +34,8 @@ const ISOLATED_ENV = Object.freeze({
   SESSION_HANDOFF_THRESHOLD: '3',
   SESSION_HANDOFF_REMIND_EVERY: '2',
   SESSION_HANDOFF_PRE_COMPACTION_TOKENS: '380000',
+  SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH: 'true',
+  SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'false',
 });
 
 function buildSubprocessEnv(overrides = {}) {
@@ -41,6 +44,19 @@ function buildSubprocessEnv(overrides = {}) {
     if (/^(?:ANTIGRAVITY_|SESSION_HANDOFF_)/i.test(key)) delete env[key];
   }
   return { ...env, ...ISOLATED_ENV, ...overrides };
+}
+
+function spawnAsync(cmd, args, options = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    const timer = options.timeout ? setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, options.timeout) : null;
+    child.on('error', (err) => { if (timer) clearTimeout(timer); rejectPromise(err); });
+    child.on('close', (status) => { if (timer) clearTimeout(timer); resolvePromise({ status, stdout, stderr }); });
+  });
 }
 
 function makeTempDir(prefix = 'session-handoff-v3-') {
@@ -367,11 +383,15 @@ test('v2 backward compatibility + multi-hop resume lineage + read-only launch pr
       received.push({ url: req.url, body: parsed });
       res.setHeader('Content-Type', 'application/json');
       if (req.url.endsWith('/GetConversation')) {
-        res.end(JSON.stringify({ id: parsed.conversationId, metadata: { projectId: 'proj-ls', environmentId: 'env-1' }, annotations: { title: '[交接] Phase 1' } }));
+        res.end(JSON.stringify({ id: parsed.conversationId, metadata: { projectId: 'proj-ls', environmentId: 'env-1' }, annotations: { title: '[交接] Phase 1', conversationGroupId: 'grp-main' } }));
         return;
       }
       if (req.url.endsWith('/CreateConversation')) {
         res.end(JSON.stringify({ conversation: { id: 'new-conv-300' } }));
+        return;
+      }
+      if (req.url.endsWith('/UpdateConversation')) {
+        res.end(JSON.stringify({ id: parsed.conversationId, annotations: parsed.annotations }));
         return;
       }
       res.statusCode = 404;
@@ -434,9 +454,10 @@ test('v2 backward compatibility + multi-hop resume lineage + read-only launch pr
     assert.equal(hop2.contract.lineage.hop, 1);
     assert.equal(hop2.contract.lineage.rootGoal, 'Original Root Mission');
     assert.equal(hop2.contract.lineage.parentHeadSha, headSha);
+    assert.equal(hop2.contract.lineage.rootHeadSha, headSha);
     assert.match(readFileSync(hop2.handoffPath, 'utf8'), /hop2 commit A/);
 
-    // 3. Launch refuses unfilled TODO, succeeds once filled, proves read-only preflight does NOT mutate ledger/state in another artifact dir, and preserves model/projectId/envId + dynamic title!
+    // 3. Launch refuses unfilled TODO, succeeds once filled, proves read-only preflight does NOT mutate ledger/state in another artifact dir, and verifies v3.1 prefix title + baton-pass!
     await assert.rejects(() => runLaunch(hop2.handoffPath, { 'dry-run': true }, env), /unfilled TODO/);
     writeFileSync(hop2.handoffPath, readFileSync(hop2.handoffPath, 'utf8').replace(/<!-- TODO[^>]*-->/g, '无'), 'utf8');
 
@@ -448,13 +469,22 @@ test('v2 backward compatibility + multi-hop resume lineage + read-only launch pr
     assert.equal(launched.model, 'gemini-4-neon-xhigh');
     assert.equal(launched.projectId, 'proj-ls');
     assert.equal(launched.environmentId, 'env-1');
+    assert.equal(launched.batonPass.newUpdated, true);
+    assert.equal(launched.batonPass.oldUpdated, true);
+    assert.equal(launched.batonPass.oldArchived, false, 'default archiveOldOnLaunch=false must protect unread old window');
+    assert.deepEqual(launched.batonPass.warnings, []);
     assert.equal(existsSync(dstWatchLedger), false, 'read-only launch preflight must NOT write target plan-ledger.md');
     assert.equal(existsSync(dstWatchState), false, 'read-only launch preflight must NOT write target state file');
     assert.equal(readFileSync(hop2LedgerPath, 'utf8'), hop2LedgerRaw);
     assert.equal(statSync(hop2LedgerPath).mtimeMs, ledgerMtimeBefore);
     const createCall = received.find((r) => r.url.endsWith('/CreateConversation'));
-    assert.equal(createCall.body.title, '[交接] Phase 1 · slice3');
+    assert.equal(createCall.body.title, '▶#2 slice3 · Phase 1');
+    assert.deepEqual(createCall.body.tags, ['handoff', 'handoff-root:root-0']);
     assert.match(createCall.body.prompt[0].text, /handoff\.mjs" resume "/);
+    const updateCalls = received.filter((r) => r.url.endsWith('/UpdateConversation'));
+    assert.equal(updateCalls.length, 2);
+    assert.deepEqual(updateCalls[0].body, { conversationId: 'new-conv-300', annotations: { pinned: true, conversationGroupId: 'grp-main' } });
+    assert.deepEqual(updateCalls[1].body, { conversationId: 'hop2-conv', annotations: { title: '✓#1 Phase 1', pinned: false } });
 
     // Status & mute integrate cleanly under isolated config
     const m = runMute({ 'artifact-dir': hop2Art, transcript: hop2T, 'conversation-id': 'hop2-conv' }, ISOLATED_ENV);
@@ -823,13 +853,14 @@ test('runLaunch safety gates (preflight BLOCKED, missing model anti-flash-downgr
       ISOLATED_ENV,
     );
     assert.equal(dryOk.dryRun, true);
-    assert.equal(dryOk.requestBody.title, '[交接] Custom Title');
+    assert.equal(dryOk.requestBody.title, '▶#1 Custom Title');
     assert.equal(dryOk.requestBody.prompt[0].text, 'Custom launch prompt body');
+    assert.equal(dryOk.batonPassPlan.enabled, true);
 
-    const noProjDry = await runLaunch(noProjPath, { 'allow-no-project': true, title: '[交接] Already Prefixed', 'dry-run': true }, ISOLATED_ENV);
+    const noProjDry = await runLaunch(noProjPath, { 'allow-no-project': true, title: '▶#1 [交接] Already Prefixed', 'dry-run': true }, ISOLATED_ENV);
     assert.equal(noProjDry.dryRun, true);
     assert.equal(noProjDry.requestBody.projectId, undefined);
-    assert.equal(noProjDry.requestBody.title, '[交接] Already Prefixed');
+    assert.equal(noProjDry.requestBody.title, '▶#1 Already Prefixed');
 
     // Missing ANTIGRAVITY_LS_ADDRESS / CSRF rejects when not dry-run
     await assert.rejects(() => runLaunch(filledPath, {}, ISOLATED_ENV), /ANTIGRAVITY_LS_ADDRESS/);
@@ -1222,5 +1253,419 @@ test('all 6 CLI subcommands real subprocess E2E (collect, prompt, resume exit 0,
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(appData, { recursive: true, force: true });
+  }
+});
+
+test('v3.1 titles & baton-pass safety: dot-containing base titles, empty annotations.title hygiene, cross-window isolation (M26), pin-before-archive safety (M24), --no-baton & --archive-old=false', async () => {
+  const repo = createSampleRepo();
+  const art = makeTempDir('handoff-baton-');
+  const calls = [];
+  const convStore = new Map([
+    ['hop0-dot', { id: 'hop0-dot', metadata: { projectId: 'proj-b', environmentId: 'env-b' }, annotations: { title: '卷舒 · 开书动画路线1', conversationGroupId: 'grp-ui' } }],
+    ['hop1-dot', { id: 'hop1-dot', metadata: { projectId: 'proj-b', environmentId: 'env-b' }, annotations: { title: '▶#1 卷舒 · 开书动画路线1' } }],
+    ['empty-ann', { id: 'empty-ann', metadata: { projectId: 'proj-b' }, annotations: {}, state: { summary: 'A'.repeat(300) } }],
+    ['already-old', { id: 'already-old', metadata: { projectId: 'proj-b' }, annotations: { title: '✓#2 slice2 · Base Task' } }],
+    ['legacy-dot', { id: 'legacy-dot', metadata: { projectId: 'proj-b' }, annotations: { title: '[交接] 卷舒 · 开书动画' } }],
+    ['unrelated-win-B', { id: 'unrelated-win-B', metadata: { projectId: 'proj-b' }, annotations: { title: 'Unrelated Window B', pinned: true } }],
+  ]);
+  let failNewUpdate = false;
+  let failOldUpdate = false;
+  let createSeq = 0;
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      calls.push({ url: req.url, body: parsed });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url.endsWith('/GetConversation')) {
+        const rec = convStore.get(parsed.conversationId);
+        if (!rec) { res.statusCode = 404; res.end('{}'); return; }
+        res.end(JSON.stringify(rec));
+        return;
+      }
+      if (req.url.endsWith('/CreateConversation')) {
+        createSeq += 1;
+        res.end(JSON.stringify({ conversation: { id: `launched-${createSeq}` } }));
+        return;
+      }
+      if (req.url.endsWith('/UpdateConversation')) {
+        if (failNewUpdate && String(parsed.conversationId).startsWith('launched-')) {
+          res.statusCode = 500;
+          res.end('pin failed');
+          return;
+        }
+        if (failOldUpdate && !String(parsed.conversationId).startsWith('launched-')) {
+          res.statusCode = 500;
+          res.end('old update failed');
+          return;
+        }
+        res.end(JSON.stringify({ id: parsed.conversationId, annotations: parsed.annotations }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseEnv = { ...ISOLATED_ENV, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+
+  try {
+    const head0 = git(repo, ['rev-parse', 'HEAD']);
+    const makeFilledHandoff = async (subName, convId, transcriptEntries, extraFlags = {}) => {
+      const aDir = join(art, subName);
+      const t = writeTranscript(aDir, transcriptEntries);
+      const col = await runCollect({ cwd: repo, transcript: t, 'artifact-dir': aDir, ...(convId ? { 'conversation-id': convId } : {}), 'project-id': 'proj-b', ...extraFlags }, baseEnv);
+      writeFileSync(col.handoffPath, readFileSync(col.handoffPath, 'utf8').replace(/<!-- TODO[^>]*-->/g, '无'), 'utf8');
+      return col;
+    };
+
+    // 1. Hop 0 Chinese title containing " · " without slug -> must NOT chop "卷舒 · "!
+    const col0 = await makeFilledHandoff('h0', 'hop0-dot', [
+      { step_index: 0, type: 'USER_INPUT', content: 'start dot title' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    assert.equal(col0.contract.source.baseTitle, '卷舒 · 开书动画路线1');
+    calls.length = 0;
+    const ln1 = await runLaunch(col0.handoffPath, {}, baseEnv);
+    assert.equal(ln1.title, '▶#1 卷舒 · 开书动画路线1');
+    const upd1 = calls.filter((c) => c.url.endsWith('/UpdateConversation'));
+    assert.deepEqual(upd1[0].body, { conversationId: ln1.conversationId, annotations: { pinned: true, conversationGroupId: 'grp-ui' } });
+    assert.deepEqual(upd1[1].body, { conversationId: 'hop0-dot', annotations: { title: '✓#0 卷舒 · 开书动画路线1', pinned: false } });
+
+    // 2. Hop 1 ("▶#1 卷舒 · 开书动画路线1") with --slug wave2 -> keeps rootHeadSha & preserves full baseTitle without losing "卷舒 · "!
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 10;\n', 'utf8');
+    git(repo, ['add', 'src/app.js']);
+    git(repo, ['commit', '-m', 'dot title hop1']);
+    const col1 = await makeFilledHandoff('h1', 'hop1-dot', [
+      { step_index: 0, type: 'USER_INPUT', content: `/goal 请接管上一窗口（conversation://hop0-dot）\n1. \`node "handoff.mjs" resume "${col0.handoffPath}"\`` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ], { slug: 'wave2' });
+    assert.equal(col1.contract.lineage.hop, 1);
+    assert.equal(col1.contract.lineage.rootHeadSha, head0);
+    assert.equal(col1.contract.source.baseTitle, '卷舒 · 开书动画路线1');
+    calls.length = 0;
+    const ln2 = await runLaunch(col1.handoffPath, {}, baseEnv);
+    assert.equal(ln2.title, '▶#2 wave2 · 卷舒 · 开书动画路线1');
+    const upd2 = calls.filter((c) => c.url.endsWith('/UpdateConversation'));
+    assert.deepEqual(upd2[1].body, { conversationId: 'hop1-dot', annotations: { title: '✓#1 卷舒 · 开书动画路线1', pinned: false } });
+
+    // 3. Empty annotations.title (300-char summary) -> MUST omit `title` in old window UpdateConversation (never write summary as title!)
+    const colEmpty = await makeFilledHandoff('empty', 'empty-ann', [
+      { step_index: 0, type: 'USER_INPUT', content: 'empty ann' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    calls.length = 0;
+    await runLaunch(colEmpty.handoffPath, {}, baseEnv);
+    const updEmpty = calls.filter((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'empty-ann');
+    assert.equal(updEmpty.length, 1);
+    assert.deepEqual(updEmpty[0].body.annotations, { pinned: false }, 'must NOT write 300-char summary or blank title into annotations.title');
+
+    // 4. Already-renamed source `✓#2 ...` stays idempotent, legacy `[交接] 卷舒 · 开书动画` does NOT flip, and `--archive-old` archives when new pin succeeds
+    const colOld = await makeFilledHandoff('already', 'already-old', [
+      { step_index: 0, type: 'USER_INPUT', content: 'retry launch' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    calls.length = 0;
+    const lnRetry = await runLaunch(colOld.handoffPath, { 'archive-old': true }, baseEnv);
+    assert.equal(lnRetry.title, '▶#3 Base Task', 'must advance from title hop #2 even without parent handoff file');
+    assert.equal(lnRetry.batonPass.oldArchived, true);
+    const updRetryOld = calls.find((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'already-old');
+    assert.deepEqual(updRetryOld.body.annotations, { title: '✓#2 slice2 · Base Task', pinned: false, archived: true });
+
+    const colLeg = await makeFilledHandoff('legdot', 'legacy-dot', [
+      { step_index: 0, type: 'USER_INPUT', content: 'legacy dot' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    calls.length = 0;
+    await runLaunch(colLeg.handoffPath, {}, baseEnv);
+    const updLeg = calls.find((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'legacy-dot');
+    assert.equal(updLeg.body.annotations.title, '✓#0 卷舒 · 开书动画', 'legacy title containing Chinese " · " must NOT flip');
+
+    // 5. M26 guard: missing contract.source.conversationId MUST NEVER mutate env.ANTIGRAVITY_CONVERSATION_ID (unrelated-win-B)!
+    const colNoSrc = await makeFilledHandoff('nosrc', null, [
+      { step_index: 0, type: 'USER_INPUT', content: 'no source conv id' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    calls.length = 0;
+    const lnNoSrc = await runLaunch(colNoSrc.handoffPath, { 'archive-old': true }, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: 'unrelated-win-B' });
+    assert.equal(lnNoSrc.batonPass.oldUpdated, false);
+    assert.ok(lnNoSrc.batonPass.warnings.some((w) => w.includes('conversationId is missing')));
+    const createNoSrc = calls.find((c) => c.url.endsWith('/CreateConversation'));
+    assert.deepEqual(createNoSrc.body.tags, ['handoff'], 'must NOT attach unrelated-win-B as handoff-root');
+    assert.equal(
+      calls.some((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'unrelated-win-B'),
+      false,
+      'must NEVER mutate unrelated env.ANTIGRAVITY_CONVERSATION_ID',
+    );
+
+    // 6. M24 guard: when pinning new window fails (HTTP 500), runLaunch MUST NOT throw AND MUST suppress BOTH archiving AND unpinning old window!
+    failNewUpdate = true;
+    calls.length = 0;
+    const lnPinFail = await runLaunch(col0.handoffPath, { 'archive-old': true }, baseEnv);
+    failNewUpdate = false;
+    assert.ok(lnPinFail.conversationId);
+    assert.equal(lnPinFail.batonPass.newUpdated, false);
+    assert.equal(lnPinFail.batonPass.oldUpdated, true);
+    assert.equal(lnPinFail.batonPass.oldArchived, false, 'must suppress archiving old window when pinning new window failed');
+    assert.ok(lnPinFail.batonPass.warnings.some((w) => w.includes('pinning new window failed')));
+    const updOldAfterFail = calls.find((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'hop0-dot');
+    assert.equal(updOldAfterFail.body.annotations.archived, undefined);
+    assert.equal(updOldAfterFail.body.annotations.pinned, undefined, 'must NOT unpin source window when pinning new window failed');
+
+    // 6b. --no-pin and SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH=false MUST NOT unpin old window (and empty-title source skips UpdateConversation entirely); old UpdateConversation HTTP 500 degrades gracefully!
+    calls.length = 0;
+    await runLaunch(col0.handoffPath, { 'no-pin': true }, baseEnv);
+    const updNoPinNew = calls.find((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId.startsWith('launched-'));
+    assert.deepEqual(updNoPinNew.body.annotations, { conversationGroupId: 'grp-ui' });
+    const updNoPinOld = calls.find((c) => c.url.endsWith('/UpdateConversation') && c.body.conversationId === 'hop0-dot');
+    assert.deepEqual(updNoPinOld.body.annotations, { title: '✓#0 卷舒 · 开书动画路线1' }, '--no-pin must NOT send pinned:false to source window');
+
+    calls.length = 0;
+    await runLaunch(colEmpty.handoffPath, {}, { ...baseEnv, SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH: 'false' });
+    assert.equal(calls.filter((c) => c.url.endsWith('/UpdateConversation')).length, 0, 'empty annotations on both sides must issue 0 UpdateConversation calls');
+
+    failOldUpdate = true;
+    calls.length = 0;
+    const lnOldFail = await runLaunch(col0.handoffPath, {}, baseEnv);
+    failOldUpdate = false;
+    assert.ok(lnOldFail.conversationId);
+    assert.equal(lnOldFail.batonPass.oldUpdated, false);
+    assert.ok(lnOldFail.batonPass.warnings.some((w) => w.includes('Failed to update source window')));
+
+    // 7. --no-baton skips all UpdateConversation calls & yields null annotations in dry-run plan; CLI `--archive-old=false` and `--archive-old=` parse as false!
+    calls.length = 0;
+    const dryNoBaton = await runLaunch(col0.handoffPath, { 'dry-run': true, 'no-baton': true }, baseEnv);
+    assert.equal(dryNoBaton.batonPassPlan.enabled, false);
+    assert.equal(dryNoBaton.batonPassPlan.newAnnotations, null);
+    assert.equal(dryNoBaton.batonPassPlan.oldAnnotations, null);
+
+    const lnNoBaton = await runLaunch(col0.handoffPath, { 'no-baton': true }, baseEnv);
+    assert.equal(lnNoBaton.batonPass.enabled, false);
+    assert.equal(calls.filter((c) => c.url.endsWith('/UpdateConversation')).length, 0);
+
+    for (const flagArg of ['--archive-old=false', '--archive-old=']) {
+      const cliLaunchFalseArchive = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'launch', col0.handoffPath, '--dry-run', flagArg],
+        { cwd: repo, env: buildSubprocessEnv({ SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'true' }), encoding: 'utf8', timeout: 20000 },
+      );
+      assert.equal(cliLaunchFalseArchive.status, 0, cliLaunchFalseArchive.stderr);
+      const cliDryJson = JSON.parse(cliLaunchFalseArchive.stdout);
+      assert.equal(cliDryJson.batonPassPlan.oldAnnotations.archived, undefined, `${flagArg} must not set archived:true`);
+    }
+
+    // 8. P2-3 ASCII root title containing " · " (e.g. `app · Auth Refactor`) stays intact when Hop 1 has no slug!
+    convStore.set('ascii-dot-h0', { id: 'ascii-dot-h0', metadata: { projectId: 'proj-b' }, annotations: { title: 'app · Auth Refactor' } });
+    convStore.set('ascii-dot-h1', { id: 'ascii-dot-h1', metadata: { projectId: 'proj-b' }, annotations: { title: '▶#1 app · Auth Refactor' } });
+    const colAsc0 = await makeFilledHandoff('asc0', 'ascii-dot-h0', [
+      { step_index: 0, type: 'USER_INPUT', content: 'ascii dot' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    const colAsc1 = await makeFilledHandoff('asc1', 'ascii-dot-h1', [
+      { step_index: 0, type: 'USER_INPUT', content: `请接管上一窗口（conversation://ascii-dot-h0）\n1. \`node "handoff.mjs" resume "${colAsc0.handoffPath}"\`` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ], { slug: 's2' });
+    assert.equal(colAsc1.contract.source.baseTitle, 'app · Auth Refactor');
+    const lnAsc2 = await runLaunch(colAsc1.handoffPath, { 'dry-run': true }, baseEnv);
+    assert.equal(lnAsc2.requestBody.title, '▶#2 s2 · app · Auth Refactor');
+  } finally {
+    server.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(art, { recursive: true, force: true });
+  }
+});
+
+test('runCleanup safety gates: missing projectId hard-block (M23), dry-run default (M20), 3-tier lineage discovery, running/current/starred/singleton/ordinary/Edge-C protections (M21/M22/M25), pagination & CLI E2E', async () => {
+  const listRequests = [];
+  const updateRequests = [];
+  let paginationMode = 'normal';
+  let failArchiveId = null;
+
+  const page1 = [
+    // Chain 1 (real-world 4-window chain with untagged Hop 0 & manually-pasted untagged middle hop + RUNNING head)
+    { id: 'dc5f861d-0000-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: [] }, annotations: { title: 'Open Code Review Delegate' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T10:00:00Z' } },
+    { id: '2f12fa21-0000-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '[交接] Open Code Review Delegate' }, state: { summary: '请接管上一窗口的未完成工作（源会话：conversation://dc5f861d-0000）', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T11:00:00Z' } },
+    { id: '08868e5d-0000-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: [] }, annotations: { title: 'Manual Pasted Middle' }, state: { summary: '请接管上一窗口（conversation://2f12fa21-0000）', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T12:00:00Z' } },
+    { id: '040652d5-0000-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '▶#3 wave3 · Wave 2 C++', pinned: true }, state: { summary: '/goal 请接管上一窗口（conversation://08868e5d-0000）', runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-26T13:00:00Z' } },
+
+    // Chain 2 (v3.1 handoff-root:<rootId> pulling untagged Hop 0 whose summary casually cites hex-UUID ordinary conv + starred + current + non-head RUNNING & CANCELLING + stale pinned)
+    { id: 'root-2222-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: [] }, annotations: { title: 'Root Task Two' }, state: { summary: '参考 conversation://11112222-3333 的架构设计实现功能', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T09:00:00Z' } },
+    { id: 'mid-star-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '✓#1 Root Task Two', starred: true }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T10:00:00Z' } },
+    { id: 'mid-curr-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '✓#2 Root Task Two' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T10:30:00Z' } },
+    { id: 'mid-actv-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '✓#2b Root Task Two' }, state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-26T10:35:00Z' } },
+    { id: 'mid-runn-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '✓#3 Root Task Two' }, state: { runState: 'RUN_STATE_CANCELLING', updateTime: '2026-12-26T10:45:00Z' } },
+    { id: 'mid-stal-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '✓#4 Root Task Two', pinned: true }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T11:00:00Z' } },
+    { id: 'head-222-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-2222-0000-0000-000000000000'] }, annotations: { title: '▶#5 Root Task Two', pinned: true }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T12:00:00Z' } },
+  ];
+
+  const page2 = [
+    // Ordinary non-handoff conversation with realistic hex UUID (MUST NEVER be touched even when casually cited by Hop-0! M22 & M28)
+    { id: '11112222-3333-4444-5555-666677778888', metadata: { projectId: 'proj-c', tags: [] }, annotations: { title: 'Project Line Count Check' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T14:00:00Z' } },
+    // Singleton handoff (MUST NEVER be archived! M22)
+    { id: 'single-h-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '▶#1 Solo Mission' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T14:00:00Z' } },
+    // M25 counterexample: yesterday chain X (#3) vs today independent chain Y (#1) sharing same baseTitle "Auth refactor" -> MUST NOT merge via Edge C!
+    { id: 'chain-x3-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-X'] }, annotations: { title: '✓#3 final · Auth refactor' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-25T01:00:00Z' } },
+    { id: 'chain-y1-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff', 'handoff-root:root-Y'] }, annotations: { title: '▶#1 hotfix · Auth refactor' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T08:00:00Z' } },
+    // Valid Edge C legacy fallback (same baseTitle, no root tag, no parent ref)
+    { id: 'leg-old1-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '[交接] Legacy Cleanup Target' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T07:00:00Z' } },
+    { id: 'leg-new2-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '[交接] Legacy Cleanup Target' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T09:00:00Z' } },
+    // Ambiguous Edge C dual active ▶# heads (no root tag, no parent ref) -> MUST NOT archive either!
+    { id: 'amb-a300-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '▶#3 Ambiguous Dual Head' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T07:00:00Z' } },
+    { id: 'amb-b100-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '▶#1 Ambiguous Dual Head' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T09:00:00Z' } },
+    // P1-2 client-side defense: foreign-project handoff chain + already-archived item leaked by server MUST be filtered out!
+    { id: 'other-p1-0000-0000-000000000000', metadata: { projectId: 'proj-FOREIGN', tags: ['handoff', 'handoff-root:other-p1-0000-0000-000000000000'] }, annotations: { title: '✓#1 Foreign Task' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T07:00:00Z' } },
+    { id: 'other-p2-0000-0000-000000000000', metadata: { projectId: 'proj-FOREIGN', tags: ['handoff', 'handoff-root:other-p1-0000-0000-000000000000'] }, annotations: { title: '▶#2 Foreign Task' }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T09:00:00Z' } },
+    { id: 'already-arch-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '[交接] Legacy Cleanup Target', archived: true }, state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T06:00:00Z' } },
+    // P2-1 unresolved archived parent ref MUST NOT merge via Edge C with same-title legacy item!
+    { id: 'orphan-p-0000-0000-000000000000', metadata: { projectId: 'proj-c', tags: ['handoff'] }, annotations: { title: '[交接] Legacy Cleanup Target' }, state: { summary: '请接管上一窗口（conversation://deadbeef-9999）', runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T06:30:00Z' } },
+  ];
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url.endsWith('/ListConversations')) {
+        listRequests.push(parsed);
+        if (paginationMode === 'repeat_token') {
+          res.end(JSON.stringify({ conversations: [], nextPageToken: 'stuck-tok' }));
+          return;
+        }
+        if (paginationMode === 'overflow_pages') {
+          res.end(JSON.stringify({ conversations: [], nextPageToken: `tok-${listRequests.length}` }));
+          return;
+        }
+        if (!parsed.pageToken) {
+          res.end(JSON.stringify({ conversations: page1, nextPageToken: 'p2' }));
+        } else {
+          res.end(JSON.stringify({ conversations: page2 }));
+        }
+        return;
+      }
+      if (req.url.endsWith('/UpdateConversation')) {
+        updateRequests.push(parsed);
+        if (failArchiveId && parsed.conversationId === failArchiveId) {
+          res.statusCode = 500;
+          res.end('archive failed');
+          return;
+        }
+        res.end(JSON.stringify({ id: parsed.conversationId, annotations: parsed.annotations }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const lsEnv = { ...ISOLATED_ENV, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+
+  try {
+    // 1. M23 guard: missing projectId without --all-projects MUST reject even when live LS env is present!
+    await assert.rejects(() => runCleanup({}, lsEnv), /Refusing to run cleanup across all projects/);
+    assert.equal(listRequests.length, 0);
+
+    // 2. M20/M21/M22/M25/M27/M28 dry-run check: exact ListConversations request payload + exact toArchive set + ZERO UpdateConversation calls!
+    const preview = await runCleanup({ 'project-id': 'proj-c', 'conversation-id': 'mid-curr-0000-0000-000000000000' }, lsEnv);
+    assert.equal(preview.ok, true);
+    assert.equal(preview.dryRun, true);
+    // Assert ListConversations request payloads (projectId, includeArchived:false, pageToken) so P1-2 cannot be silently dropped!
+    assert.equal(listRequests.length, 2);
+    assert.deepEqual(listRequests[0], { pageSize: 100, includeArchived: false, projectId: 'proj-c' });
+    assert.deepEqual(listRequests[1], { pageSize: 100, includeArchived: false, projectId: 'proj-c', pageToken: 'p2' });
+    // Foreign-project (2) + already-archived (1) MUST be filtered out on client side
+    assert.equal(preview.scannedCount, page1.length + page2.length - 3);
+    assert.equal(updateRequests.length, 0, 'dry-run cleanup MUST make 0 UpdateConversation calls');
+    assert.deepEqual(
+      preview.toArchive.map((x) => x.id).sort(),
+      [
+        '08868e5d-0000-0000-0000-000000000000',
+        '2f12fa21-0000-0000-0000-000000000000',
+        'dc5f861d-0000-0000-0000-000000000000',
+        'leg-old1-0000-0000-000000000000',
+        'mid-stal-0000-0000-000000000000',
+        'root-2222-0000-0000-000000000000',
+      ],
+    );
+    // Verify every protection reason explicitly (no shortcut false-green!)
+    const chain2 = preview.chains.find((ch) => ch.keep.some((k) => k.id.startsWith('head-222-')));
+    assert.ok(chain2);
+    assert.equal(chain2.keep.find((k) => k.id.startsWith('mid-actv-'))?.reason, 'running', 'non-head RUN_STATE_RUNNING must hit L1623 running protection');
+    assert.equal(chain2.keep.find((k) => k.id.startsWith('mid-runn-'))?.reason, 'running', 'non-head RUN_STATE_CANCELLING must hit L1623 running protection');
+    assert.equal(chain2.keep.find((k) => k.id.startsWith('mid-curr-'))?.reason, 'current_session');
+    assert.equal(chain2.keep.find((k) => k.id.startsWith('mid-star-'))?.reason, 'starred');
+    assert.equal(preview.chains.some((ch) => ch.keep.some((k) => k.id.startsWith('11112222-')) || ch.archive.some((a) => a.id.startsWith('11112222-'))), false, 'ordinary conversation casually cited by Hop-0 must NOT enter chains or archive');
+    assert.equal(preview.chains.some((ch) => ch.keep.some((k) => k.id.startsWith('other-p'))), false, 'foreign-project conversations must be filtered out client-side');
+    assert.equal(preview.chains.some((ch) => ch.size === 1 && ch.keep[0]?.id.startsWith('single-h-') && ch.keep[0]?.reason === 'singleton'), true);
+    assert.equal(preview.chains.some((ch) => ch.size === 1 && ch.keep[0]?.id.startsWith('orphan-p-') && ch.keep[0]?.reason === 'singleton'), true, 'unresolved parent ref must NOT merge via Edge C');
+    assert.equal(preview.chains.some((ch) => ch.size === 1 && ch.keep[0]?.id.startsWith('chain-x3-') && ch.keep[0]?.reason === 'singleton'), true, 'distinct handoff-root:root-X must NOT merge via Edge C');
+    assert.equal(preview.chains.some((ch) => ch.size === 1 && ch.keep[0]?.id.startsWith('chain-y1-') && ch.keep[0]?.reason === 'singleton'), true, 'distinct handoff-root:root-Y must NOT merge via Edge C');
+    assert.equal(preview.chains.find((ch) => ch.keep.some((k) => k.id.startsWith('amb-a300-')))?.keep.every((k) => k.reason === 'ambiguous_active_heads'), true);
+    assert.ok(preview.warnings.some((w) => w.includes('Ambiguous Dual Head')));
+
+    // 3. Real --apply with best-effort partial failure handling
+    failArchiveId = 'leg-old1-0000-0000-000000000000';
+    const applied = await runCleanup({ 'project-id': 'proj-c', 'conversation-id': 'mid-curr-0000-0000-000000000000', apply: true }, lsEnv);
+    failArchiveId = null;
+    assert.equal(applied.dryRun, false);
+    assert.equal(applied.ok, false);
+    assert.equal(applied.archived.length, 5);
+    assert.equal(applied.failed.length, 1);
+    assert.equal(applied.failed[0].id, 'leg-old1-0000-0000-000000000000');
+    for (const u of updateRequests) {
+      assert.deepEqual(u.annotations, { archived: true, pinned: false });
+    }
+
+    // 4. Pagination safety: repeated token stops immediately (and --all-projects omits projectId); >10 pages sets truncated=true
+    listRequests.length = 0;
+    paginationMode = 'repeat_token';
+    const repRes = await runCleanup({ 'all-projects': true }, lsEnv);
+    assert.equal(listRequests.length, 2);
+    assert.equal('projectId' in listRequests[0], false, '--all-projects must omit projectId');
+    assert.ok(repRes.warnings.some((w) => w.includes('repeated nextPageToken')));
+
+    listRequests.length = 0;
+    paginationMode = 'overflow_pages';
+    const capRes = await runCleanup({ 'all-projects': true }, lsEnv);
+    assert.equal(listRequests.length, 10);
+    assert.equal(capRes.truncated, true);
+    paginationMode = 'normal';
+
+    // 5. CLI subprocess E2E for `cleanup` (async spawn): `--apply=false` & `--apply=` stay dry-run; `--apply` partial failure exits 1; missing projectId exits 1
+    for (const dryFlag of ['--apply=false', '--apply=']) {
+      updateRequests.length = 0;
+      const cliDry = await spawnAsync(
+        process.execPath,
+        [CLI_PATH, 'cleanup', dryFlag, '--project-id=proj-c'],
+        { env: buildSubprocessEnv({ ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok', ANTIGRAVITY_CONVERSATION_ID: 'mid-curr-0000-0000-000000000000' }), timeout: 20000 },
+      );
+      assert.equal(cliDry.status, 0, cliDry.stderr);
+      assert.equal(JSON.parse(cliDry.stdout).dryRun, true);
+      assert.equal(updateRequests.length, 0, `CLI cleanup ${dryFlag} must NOT invoke UpdateConversation`);
+    }
+
+    failArchiveId = 'leg-old1-0000-0000-000000000000';
+    const cliPartialFail = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'cleanup', '--apply', '--project-id=proj-c'],
+      { env: buildSubprocessEnv({ ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok', ANTIGRAVITY_CONVERSATION_ID: 'mid-curr-0000-0000-000000000000' }), timeout: 20000 },
+    );
+    failArchiveId = null;
+    assert.equal(cliPartialFail.status, 1, 'CLI cleanup --apply with partial archive failure must exit 1');
+    assert.equal(JSON.parse(cliPartialFail.stdout).failed.length, 1);
+
+    const cliNoProj = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'cleanup'],
+      { env: buildSubprocessEnv({ ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok' }), timeout: 20000 },
+    );
+    assert.equal(cliNoProj.status, 1);
+    assert.match(cliNoProj.stderr, /Refusing to run cleanup across all projects/);
+  } finally {
+    server.close();
   }
 });

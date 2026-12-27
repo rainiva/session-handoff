@@ -32,7 +32,15 @@ const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/;
 const PINNED_SECTION_RE = /(?:关键)?拍板|排雷|红线|决策|pinned|pitfalls/i;
 const WAVE_HEADING_PREFIX_RE = /^(?:wave|波次|阶段|phase|slice|切片|第[一二三四五六七八九十\d]+[波阶片])/i;
 
-const DEFAULT_CONFIG = Object.freeze({ enabled: true, remindCard: true, threshold: 3, remindEvery: 2, preCompactionTokens: 380000 });
+const DEFAULT_CONFIG = Object.freeze({
+  enabled: true,
+  remindCard: true,
+  threshold: 3,
+  remindEvery: 2,
+  preCompactionTokens: 380000,
+  pinLatestOnLaunch: true,
+  archiveOldOnLaunch: false,
+});
 
 const toPosixPath = (p) => String(p || '').replace(/\\/g, '/');
 const toFileUri = (p) => {
@@ -71,6 +79,8 @@ function readRangeSync(filePath, offset, length) {
   }
 }
 
+const hasNonEmptyEnv = (env, key) => env[key] !== undefined && String(env[key]).trim() !== '';
+
 function loadConfig(configPath = DEFAULT_CONFIG_PATH, env = process.env) {
   let cfg = {};
   try {
@@ -80,8 +90,8 @@ function loadConfig(configPath = DEFAULT_CONFIG_PATH, env = process.env) {
     }
   } catch {}
   return {
-    enabled: env.SESSION_HANDOFF_ENABLED !== undefined ? parseBoolEnv(env.SESSION_HANDOFF_ENABLED) : cfg.enabled !== false,
-    remindCard: env.SESSION_HANDOFF_REMIND_CARD !== undefined ? parseBoolEnv(env.SESSION_HANDOFF_REMIND_CARD) : cfg.remindCard !== false,
+    enabled: hasNonEmptyEnv(env, 'SESSION_HANDOFF_ENABLED') ? parseBoolEnv(env.SESSION_HANDOFF_ENABLED) : cfg.enabled !== false,
+    remindCard: hasNonEmptyEnv(env, 'SESSION_HANDOFF_REMIND_CARD') ? parseBoolEnv(env.SESSION_HANDOFF_REMIND_CARD) : cfg.remindCard !== false,
     threshold: parsePositiveInt(env.SESSION_HANDOFF_THRESHOLD ?? cfg.threshold, DEFAULT_CONFIG.threshold, false),
     remindEvery: parsePositiveInt(env.SESSION_HANDOFF_REMIND_EVERY ?? cfg.remindEvery, DEFAULT_CONFIG.remindEvery, true),
     preCompactionTokens: parsePositiveInt(
@@ -89,6 +99,12 @@ function loadConfig(configPath = DEFAULT_CONFIG_PATH, env = process.env) {
       DEFAULT_CONFIG.preCompactionTokens,
       true,
     ),
+    pinLatestOnLaunch: hasNonEmptyEnv(env, 'SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH')
+      ? parseBoolEnv(env.SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH)
+      : cfg.pinLatestOnLaunch !== false,
+    archiveOldOnLaunch: hasNonEmptyEnv(env, 'SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH')
+      ? parseBoolEnv(env.SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH)
+      : cfg.archiveOldOnLaunch === true,
   };
 }
 

@@ -3,5 +3,7 @@
   "remindCard": true,
   "threshold": 3,
   "remindEvery": 2,
-  "preCompactionTokens": 380000
+  "preCompactionTokens": 380000,
+  "pinLatestOnLaunch": true,
+  "archiveOldOnLaunch": false
 }

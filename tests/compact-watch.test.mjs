@@ -37,6 +37,8 @@ const ISOLATED_ENV = Object.freeze({
   SESSION_HANDOFF_THRESHOLD: '3',
   SESSION_HANDOFF_REMIND_EVERY: '2',
   SESSION_HANDOFF_PRE_COMPACTION_TOKENS: '380000',
+  SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH: 'true',
+  SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'false',
 });
 
 function buildSubprocessEnv(overrides = {}) {
@@ -1010,13 +1012,38 @@ test('utility helpers: countCompactions, loadConfig (incl. remindCard), resolveT
     writeFileSync(full, '', 'utf8');
     assert.equal(resolveTranscriptPath(full), t);
 
+    // Legacy 5-key config.json MUST default pinLatestOnLaunch=true and archiveOldOnLaunch=false!
     const cfgPath = join(dir, 'cfg.json');
     writeFileSync(cfgPath, JSON.stringify({ enabled: true, remindCard: false, threshold: 4, remindEvery: 0, preCompactionTokens: 400000 }), 'utf8');
-    assert.deepEqual(loadConfig(cfgPath, {}), { enabled: true, remindCard: false, threshold: 4, remindEvery: 0, preCompactionTokens: 400000 });
+    assert.deepEqual(loadConfig(cfgPath, {}), {
+      enabled: true,
+      remindCard: false,
+      threshold: 4,
+      remindEvery: 0,
+      preCompactionTokens: 400000,
+      pinLatestOnLaunch: true,
+      archiveOldOnLaunch: false,
+    });
+    // Empty-string env var MUST NOT flip archiveOldOnLaunch to true (parseBoolEnv("") trap)!
     assert.deepEqual(
-      loadConfig(cfgPath, { SESSION_HANDOFF_REMIND_CARD: 'true', SESSION_HANDOFF_THRESHOLD: '2', SESSION_HANDOFF_PRE_COMPACTION_TOKENS: '0' }),
-      { enabled: true, remindCard: true, threshold: 2, remindEvery: 0, preCompactionTokens: 0 },
+      loadConfig(cfgPath, {
+        SESSION_HANDOFF_REMIND_CARD: 'true',
+        SESSION_HANDOFF_THRESHOLD: '2',
+        SESSION_HANDOFF_PRE_COMPACTION_TOKENS: '0',
+        SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: '   ',
+        SESSION_HANDOFF_PIN_LATEST_ON_LAUNCH: 'false',
+      }),
+      {
+        enabled: true,
+        remindCard: true,
+        threshold: 2,
+        remindEvery: 0,
+        preCompactionTokens: 0,
+        pinLatestOnLaunch: false,
+        archiveOldOnLaunch: false,
+      },
     );
+    assert.equal(loadConfig(cfgPath, { SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'true' }).archiveOldOnLaunch, true);
 
     assert.equal(shouldRemind(2, null, { threshold: 3, remindEvery: 2 }), false);
     assert.equal(shouldRemind(3, null, { threshold: 3, remindEvery: 2 }), true);
