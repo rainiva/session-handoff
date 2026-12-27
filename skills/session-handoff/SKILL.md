@@ -4,7 +4,7 @@ description: >-
   当长会话上下文压缩过多、用户回复「交接」或要求「写交接文档并在新窗口继续」「检查压缩轮次」「静音交接」「汇总成果」「收口」「清理旧的交接窗口」时执行确定性证据驱动交接、零幻觉全链路汇总、验收收口与旧窗归档：通过脚本直采真实 Git、日志实跑验证命令与自动过期标记、一手 CHECKPOINT 坐标、置顶排雷与未完成总账，新窗口单步增量接班（resume），末波次只读汇总（summary）与确认后释放置顶（finish），并可在用户确认后防降级一键建窗与两步确认归档旧窗（cleanup）。
 ---
 
-# 长会话确定性证据交接（Session Handoff v3.2）
+# 长会话确定性证据交接（Session Handoff v4.0）
 
 > 统一脚本入口：`$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs`
 > 配套双钩子：`PostInvocation`（压缩即时回注总账与置顶排雷 + 回合结束可选 0-token 交接提示条）+ `Stop`（基于 `fullyIdle` / `continuationActive` 自动拦死尾步假收官，零重复解析、零盲跑，自动跳过子代理）。
@@ -16,7 +16,7 @@ description: >-
 2. **重度失忆禁凭模糊记忆硬凑**：若本次交接 `compactions >= 2` 且 `plan-ledger.md` 未建或无置顶排雷，**严禁旧窗口凭糊涂记忆编造排雷**——必须按第 1 节给出的一手 `CHECKPOINT` 行号坐标读取源 `transcript_full.jsonl` 原文，或派 1 次干净上下文只读子代理（`research`）读 `CHECKPOINT #1..#N` 与交接骨架提炼关键拍板/暗坑后再填入第 2 节。
 3. **绝不污染 Git 工作区**：严禁写入未被 `.gitignore` 忽略的路径；每次交接使用秒级时间戳 + 会话短 ID 独立命名，绝不写全局 `latest.md`。
 4. **精炼去水预算**：交接时模型仅填写极薄第 2 节（**≤ 15 行**），外部大审查报告/设计稿一律放路径链接，严禁整段抄录。
-5. **先确认再执行写操作，收口活体后台**：未经用户明确点头严禁调用 `launch`、`finish --apply` 或 `cleanup --apply`；交接前检查 `manage_task` / `manage_subagents`，如有运行中的本地服务/后台任务/浏览器子代理，明确询问用户先停掉还是原地保留。
+5. **先确认再执行写操作，收口活体后台与 Swarm**：未经用户明确点头严禁调用 `launch`、`finish --apply` 或 `cleanup --apply`；交接前检查 `manage_task` / `manage_subagents`，若当前会话启用了 `/swarm`，须先用 `swarm{action: "status"}` 检查活跃 workers、将 `share`/`branch` 独立工作区成果合入主工作区并收口（新窗口无法接管旧 Swarm 消息板与 workers）；如有运行中的本地服务/后台任务/浏览器子代理，明确询问用户先停掉还是原地保留。
 
 ## 场景路由
 
@@ -28,19 +28,28 @@ description: >-
 ### 场景 B：执行无损证据交接（用户回复「交接」或主动要求交接）
 
 #### 第 1 步：确定性直采真源与验证证据
-运行单条命令生成含 `HANDOFF_CONTRACT`（v3）、Git 基线、日志实跑命令与 `[STALE]` 过期标记、踩坑→修通线索、一手 `CHECKPOINT` 坐标、去噪 `USER_INPUT` 时间线、置顶排雷与折叠后未完成总账的骨架文件：
+运行单条命令生成含 `HANDOFF_CONTRACT`（v3）、Git 基线、高频精读参考文件（Top 5）、日志实跑命令与 `[STALE]` 过期标记、踩坑→修通线索、一手 `CHECKPOINT` 坐标、去噪 `USER_INPUT` 时间线、置顶排雷与折叠后未完成总账的交接文件（CLI 默认返回精简摘要，省旧窗口上下文；需完整哈希字典才加 `--full-json`）：
 
 ```powershell
 node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" collect --slug "<topic>"
 ```
 
-核对返回 JSON：确认 `gitCleanAfterWrite === true`，并通读第 1 节直采的实跑命令（尤其带 `[STALE]` 的项）、用户诉求时间线与置顶排雷/总账。
+直接核对返回的精简摘要：确认 `gitCleanAfterWrite === true`，并关注 `summary.staleCommands`、`summary.failedCommands`、`summary.compactions` 与 `summary.requiresCheckpointReview`。
 
 #### 第 2 步：只填极薄第 2 节（≤ 15 行，严禁改动第 1 节与契约块）
-用 `edit_file` 替换第 2 节的 `<!-- TODO -->` 占位：
+**除非 `summary.requiresCheckpointReview === true`（`compactions >= 2` 且无置顶排雷，须按硬纪律 #2 回读一手 `CHECKPOINT`），否则无需重读几十 KB 的整份交接文档**——直接用 `edit_file` 一次性替换文档末尾固定的 4 行占位模板：
+
+```markdown
+- **当前目标与下一步（附关键文件路径/符号）**：<!-- TODO -->
+- **人工补充排雷 / 未覆盖边界（仅补第 1 节未体现的；无则写「无」）**：<!-- TODO -->
+- **活体后台任务 / 子代理收口状态**：<!-- TODO：明确写 0 运行中，或列出需处理的进程 -->
+- **待用户确认项**：<!-- TODO：无则明确写「无」 -->
+```
+
+填写要求：
 - **当前目标与下一步**：聚焦下一步要动的文件路径与符号锚点（供新窗口 `resume` 自动做目标文件保鲜交集校验）；
 - **人工补充排雷 / 未覆盖边界**：仅补第 1 节尚未体现的暗坑、否决理由或未验证边界（若 `compactions >= 2` 且无置顶排雷，先按硬纪律 #2 回读一手 `CHECKPOINT` 或派干净只读子代理提炼；无则写「无」）；
-- **活体后台任务 / 子代理收口状态**：明确写 `0 运行中`，或列出需用户处理的进程；
+- **活体后台任务 / 子代理收口状态**：明确写 `0 运行中`，或列出需用户处理的进程或待合入收口的 Swarm workers；
 - **待用户确认项**：无则明确写「无」。
 
 #### 第 3 步：交付启动方案

@@ -2,7 +2,7 @@
 
 > **长对话聊久了，AI 突然失忆、漏掉未做完的波次、提前假装收工？换新窗口怕丢上下文、怕模型被静默降级？多波次交接后侧边栏堆满同名窗口，任务干完还一直挂在“固定”区、或者末波汇总靠脑补编造早期进度？**
 >
-> **Session Handoff (v3.2)** 是专为 Antigravity 打造的本地插件：它在后台自动盯住上下文水位与压缩事件，压缩时立刻把未完成清单与踩坑排雷塞回上下文；需要换窗时，回复 **「交接」** 自动采集真实 Git 与实跑测试证据，确认后不降级模型一键开新窗并传递置顶权杖；全部波次做完后，一句 **「汇总成果」** 产出全链路零幻觉证据总结，确认验收后一句 **「收口」** 释放置顶并可顺手归档旧窗。
+> **Session Handoff (v4.0)** 是专为 Antigravity 打造的本地插件：它在后台自动盯住上下文水位与压缩事件，压缩时立刻把未完成清单与踩坑排雷塞回上下文；需要换窗时，回复 **「交接」** 自动采集真实 Git、跨回合高频精读参考文件 Top 5 与分流去噪后的实跑测试证据（CLI 精简摘要省旧窗上下文），确认后不降级模型一键开新窗并传递置顶权杖；全部波次做完后，一句 **「汇总成果」** 产出全链路零幻觉证据总结（含子代理/Swarm 轻感知提示），确认验收后一句 **「收口」** 释放置顶并可顺手归档旧窗。
 
 ---
 
@@ -10,9 +10,9 @@
 
 1. **压缩不失忆**：长任务发生上下文压缩时，自动把「置顶关键拍板/排雷」和「尚未勾销的任务清单」立即回注给 AI，已完成波次自动折叠省上下文。
 2. **尾步防“假收官”**：如果压缩恰好发生在回答末尾导致 AI 漏掉后续步骤停了下来，会自动温和拉回续跑一次（等子代理、用户主动取消或已续跑过绝不打扰）。
-3. **证据驱动无痛换窗**：在首次压缩前（默认 ~380K tokens）和压缩达阈值（默认 3 轮）时，在回答末尾显示 0-token 提示条；回复 **「交接」** 即可自动生成带真实 Git 基线、实跑测试结果与 `[STALE]` 过期标记的交接文档，新窗口一步增量接班。
+3. **轻量证据驱动无痛换窗**：在首次压缩前（默认 ~380K tokens）和压缩达阈值（默认 3 轮）时，在回答末尾显示 0-token 提示条；回复 **「交接」** 即可自动生成带真实 Git 基线、未修改高频精读参考文件 Top 5、验证/普通命令分流结果与 `[STALE]` 过期标记的交接文档——CLI 默认返回精简摘要免去旧窗重读全文，新窗口一步增量接班少摸黑。
 4. **防降级一键建窗 + 置顶权杖接力**：经你确认后在同项目一键开新窗，强制继承当前真实模型（绝不静默降级为 `flash`）与侧边栏分组；新窗自动命名 `▶#N <slug> · <主题>` 并置顶，旧窗自动改名 `✓#<N-1>` 并取消置顶，默认保留未读旧汇报不丢信息。
-5. **末波次零幻觉成果汇总（`summary`）**：跨全部交接跳直采 Git DAG 净变更、共享分支并行/外部提交拆分、总账全量核销与幽灵提交打假、全链路实跑验证（严格区分当前末态有效 `FRESH PASS`、后续仅改文档或改代码的 `STALE` 与 `FAIL`）以及每跳第 2 节脉络，固定输出 3 条证据边界。
+5. **末波次零幻觉成果汇总（`summary`）**：跨全部交接跳批量直采 Git DAG 净变更、共享分支并行/外部提交拆分、跨全链子代理/Swarm 派发轻感知提示、总账全量核销与幽灵提交打假、全链路验证命令末态保鲜分级（严格区分当前末态有效 `FRESH PASS`、后续仅改文档或改代码的 `STALE` 与 `FAIL`，绝不拿普通运维命令冒充验证通过）以及每跳第 2 节脉络，固定输出 3 条证据边界。
 6. **验收收口释放置顶（`finish`）+ 安全批量清理（`cleanup`）**：末波次在等待你验收前继续留在“固定”区绝不失踪；你确认验收后一句 **「收口」** 经防假收口门禁校验，将标题改为 `✓#K`、取消置顶并打上 `handoff-done` 标签（可选同步归档本链旧波次）；随时也可一句 **「清理旧的交接窗口」** 两步确认批量归档旧窗——**只归档不删除**。
 
 ---
@@ -64,7 +64,7 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs"
 
 ### 2. 想换新窗口：3 步无损接班
 1. **回复「交接」**：在旧窗口直接发送 `交接`（或 `/session-handoff`）。
-2. **自动采集真实证据**：脚本从 Git 与本地日志直采分支、HEAD、未提交文件哈希、实跑测试命令及 `[STALE]` 过期标记、踩坑→修通步骤、源日志一手 `CHECKPOINT` 行号坐标与未完成总账；AI 仅补写 ≤ 15 行收尾摘要。
+2. **自动采集真实证据（低上下文开销）**：脚本从 Git 与本地日志流式直采分支、HEAD、未提交文件哈希、跨回合高频精读参考文件 Top 5、分流去噪的实跑测试命令及 `[STALE]` 过期标记、踩坑→修通步骤、源日志一手 `CHECKPOINT` 行号坐标与未完成总账；CLI 默认向旧窗返回极简摘要，AI 无需重读整份交接文档，直接 1 次编辑补写 ≤ 15 行收尾摘要（重度压缩且无置顶排雷时仍强制回读一手 `CHECKPOINT`）。
 3. **无缝切到新窗口**（二选一）：
    - **同项目一键开新窗**：确认 AI 汇报的模型与项目 ID 后点头同意，自动打开新窗口接班并把置顶权杖交给新窗口；
    - **手动 / 切目录开新窗**：复制生成的两步启动提示词粘贴到新窗口即可。
@@ -152,6 +152,10 @@ Antigravity 侧边栏会截断标题右侧。插件把核心状态与跳数**前
   可以。`finish`、`cleanup --apply` 和 `archiveOldOnLaunch` 只设置 `archived: true`，绝不删除数据，在 Antigravity 侧边栏的已归档列表中随时可以重新打开或取消归档。
 - **Q：同一个仓库并行开了好几个窗口一起往 `main` 提交，末波次汇总会不会串账？**  
   不会静默串账。`summary` 会提取本链各跳真实执行提交与总账引用，将区间提交拆分为「本链实录提交」与「同分支外部/未实录提交」，一旦存在并行提交会直接告警并单列本链触达文件。
+- **Q：会话里用过子代理或 `/swarm` 模式，交接和汇总会受影响吗？**  
+  交接前会提醒先检查并合入/收口活跃 Swarm workers（因新窗口无法接管旧 Swarm 消息板）；末波次 `summary` 会跨全链统计子代理与 Swarm 派发记录，当出现未归属提交或主窗 0 有效测试时主动给出诚实提示，避免将 worker 的独立提交或测试误判为外部污染或未验证（平时无此情况则完全静默零打扰）。
+- **Q：超长会话的 `transcript_full.jsonl` 几十上百 MB，交接会不会爆内存或卡死？**  
+  不会。v4.0 已改为 64KB→512KB 有界完整行头切片与 256KB 原始 `Buffer` 跨块流式扫描（含单行 8MB 保护与多字节 UTF-8 跨块零乱码处理），同时支持 `antigravity` / `antigravity-ide` / `antigravity-cli` 多端默认目录精准探测与沙箱/日志格式异常显式告警。
 - **Q：升级前产生的 `[交接] ...` 旧窗口也能清理吗？**  
   可以。`cleanup` 支持三层血缘识别（`handoff-root:` 标签 → 交接提示词中的 `conversation://` 父链接 → 严格受限的旧标题回溯），升级前堆积的历史交接链也能精准分组并只保留每条链最新的头窗口。
 - **Q：一键开新窗口时会不会把模型悄悄降级成 `flash`？**  
@@ -162,7 +166,7 @@ Antigravity 侧边栏会截断标题右侧。插件把核心状态与跳数**前
 ## 进阶与开发者文档
 
 <details>
-<summary><strong>点击展开：架构原理、CLI 速查与测试质量门禁（3 模块 LCOV 覆盖率 + 43 项变异杀伤力）</strong></summary>
+<summary><strong>点击展开：架构原理、CLI 速查与测试质量门禁（8 模块 LCOV 覆盖率 + 28 项核心红线变异门禁）</strong></summary>
 
 ### 架构流程
 
@@ -187,11 +191,11 @@ flowchart LR
    - **`Stop`**：零日志扫描、零总账解析，只读并立即撕毁 `pendingStopCheckAt`；仅在 `NO_TOOL_CALL && fullyIdle === true && continuationActive !== true` 时触发 1 次轻续跑。
 2. **置顶排雷活页总账（[`rules/AGENTS.md`](rules/AGENTS.md)）**：
    - 仅主会话多波次任务维护 `<Artifact Directory Path>/scratch/plan-ledger.md`，顶部置顶 `## 关键拍板与排雷`（≤ 6 KB 独立区，不计入 `unmarkedCount`/`hasOpenWork`，全波次勾销后交接仍完整保留）。
-3. **证据驱动确定性 CLI（[`scripts/handoff.mjs`](scripts/handoff.mjs) + 纯计算叶模块 [`scripts/summary-core.mjs`](scripts/summary-core.mjs)）**：
-   - `collect [--cwd <dir>] [--slug <topic>] [--out <path>]`：直采 Git 基线（含 `rootHeadSha` / `rootTitle` 血缘锚点）与轻量脏文件哈希、从 `transcript.jsonl` 抽取实跑验证命令（支持双层引号参数、真实 `<SYSTEM_MESSAGE>` 多任务打包解析与自动 `[STALE]` 过期检测）、踩坑→修通线索、`transcript_full.jsonl` 一手 `CHECKPOINT` 行号坐标及去噪用户诉求时间线；
+3. **v4.0 无环模块化确定性 CLI（薄入口 [`scripts/handoff.mjs`](scripts/handoff.mjs) + 5 个单一职责模块 `scripts/lib/{git,contract,transcript,conversation,summary}.mjs` + 纯计算叶模块 [`scripts/summary-core.mjs`](scripts/summary-core.mjs)）**：
+   - `collect [--cwd <dir>] [--slug <topic>] [--out <path>] [--full-json]`：直采 Git 基线（含 `rootHeadSha` / `rootTitle` 血缘锚点）与轻量脏文件哈希、跨不同回合去重的高频精读参考文件 Top 5、64KB→512KB 有界头切片与 256KB 原始 Buffer 流式防爆 `transcript_full.jsonl` 一手 `CHECKPOINT` 坐标、回合窗口精确工具配对、验证/普通命令分流与自动 `[STALE]` 过期检测、踩坑→修通线索及去噪用户诉求时间线；CLI 默认返回精简摘要省旧窗上下文（含 800ms 沙箱不可达 `metadataWarning` 与 6 类事件 `schemaWarning`），`--full-json` 输出完整结构；
    - `resume <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]`：兼容 v2/v3 交接单，仅对错仓（同仓 linked worktree 通过 `git-common-dir` 放行）与切分支做 `exit 2` 硬拦截；对并行提交与原地改写非阻断输出增量与目标文件保鲜告警，并无损承接总账；
    - `launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-archive-old] [--no-baton]`：只读 preflight 校验后透传 `projectId`/`environmentId`、`handoff-root:<rootId>` 血缘标签、前置 `▶#N` 短标题与真实 `model` 调用 `CreateConversation`，建窗成功后执行顺序安全“置顶/改名/分组权杖接力”；
-   - `summary [--since <rev>] [--handoff <path>] [--cwd <dir>] [--out <path>] [--format json|md] [--allow-unignored]`：突破 `MAX_LINEAGE_HOPS=8` 沿磁盘全链回溯（上限 64 跳），5 级严格 Git 起点解析（含仓库 root commit 空树回退与 `history_rewritten` 拒造假）、共享分支本链/外部提交拆分、总账全量核销与 `phantomCommitRefs` 批量打假、跨跳完整命令流末态保鲜分级（含 `docsOnlyChange` 标注且绝不误升 `freshPass`）、每跳第 2 节脉络与固定 3 条证据边界；
+   - `summary [--since <rev>] [--handoff <path>] [--cwd <dir>] [--out <path>] [--format json|md] [--allow-unignored]`：突破 `MAX_LINEAGE_HOPS=8` 沿磁盘全链回溯（上限 64 跳），批量合并 Git 查询，5 级严格 Git 起点解析（含仓库 root commit 空树回退与 `history_rewritten` 拒造假）、共享分支本链/外部提交拆分、跨全链子代理/Swarm 派发轻感知提示、总账全量核销与 `phantomCommitRefs` 批量打假、跨跳验证/普通命令分流末态保鲜分级（含 `docsOnlyChange` 标注且绝不误升 `freshPass`）、每跳第 2 节脉络与固定 3 条证据边界；
    - `finish [--apply] [--force] [--archive-old] [--archive-self] [--conversation-id <id>] [--project-id <id>]`：默认只读预览；未完成总账/脏工作区/`gitErrors`/外部运行会话硬拦截（`exit 2`）；`--apply` 先释放目标窗口（交接窗改名 `✓#K`、取消置顶、无损合并 `handoff-done` 标签并清理 `pendingStopCheckAt`；普通单窗不强加 `✓#0` 防误入 Edge C），可选仅归档本链旧波次（前置严格 HEAD 校验，不可 `--force` 绕过）；
    - `cleanup [--apply] [--project-id <id>] [--all-projects]`：默认只读预览（缺失 `projectId` 硬拦截），按 3 层血缘规则成链分组（Edge C 排除 `handoff-done`，`scoreHead` 保证 `▶ > handoff-done > legacy > ✓`），强制保留普通对话、每条链 HEAD、运行中/取消中、当前窗、星标与单窗会话，`--apply` 后仅执行可逆归档；
    - `status [--transcript <path>] [--artifact-dir <dir>]` / `mute [--off]` / `prompt <handoff-file>`：4 维健康体检、按会话静音开关、导出两步启动词。
@@ -203,9 +207,9 @@ flowchart LR
 node --test --test-timeout=30000 .\tests\compact-watch.test.mjs .\tests\handoff-kit.test.mjs
 
 # 确定性测试质量自证门禁（建议在物理目录运行，或直接运行本脚本自动解析 realpath）：
-# 1. 生产代码 LCOV 覆盖率硬门槛（仅计 scripts/*，含 compact-watch.cjs / handoff.mjs / summary-core.mjs）
+# 1. 生产代码 LCOV 覆盖率硬门槛（仅计 scripts/**/*，自动校验 8 个生产文件全覆盖无漏网）
 # 2. 隔离副本 config.json + 恶意环境变量全量 7 项双毒化密封自检
-# 3. 43 项语义变异体隔离并发杀伤力验证（要求 43/43 = 100% KILLED，输出精确击杀用例）
+# 3. 28 项高危安全与反幻觉红线变异体隔离并发杀伤力验证（要求 28/28 = 100% KILLED，输出精确击杀用例）
 node .\scripts\test-quality.mjs
 ```
 

@@ -2258,7 +2258,7 @@ test('v3.2 summary ledger, verification & output guards: unmarked INCOMPLETE (M3
       [
         '# Ledger',
         '## Wave 1',
-        `- [x] Base work (commit ${validSha}) and diverged (${divergedShort}) and missing (dead1234)`,
+        `- [x] Base work (commit ${validSha}) and diverged (commit ${divergedShort}) and missing (dead1234)`,
         '- [x] Safe prose: date (20261227), hex (`0x1a2b3c4d`), color (`#1a2b3c4d`), uuid (`11112222-3333-4444-5555-666677778888`)',
         '- Unmarked item still pending',
       ].join('\n'),
@@ -2670,5 +2670,745 @@ test('v3.2 Windows junction / symlink CLI execution, startupPrompt path preserva
     rmSync(host, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
     rmSync(art, { recursive: true, force: true });
+  }
+});
+
+test('git boundaries via public API: unborn 0-commit repo, upstream ahead/behind tracking, quoted rename porcelain & verifyGitCommitRefs cache hit', async () => {
+  const unborn = makeTempDir('handoff-unborn-');
+  const bare = makeTempDir('handoff-bare-');
+  const repo = createSampleRepo();
+  const art = makeTempDir('handoff-gitb-art-');
+  try {
+    // 1. Unborn 0-commit Git repo with staged file -> exercises headSha=null & diff --cached
+    git(unborn, ['init', '-b', 'main']);
+    writeFileSync(join(unborn, 'hello.txt'), 'staged before first commit\n', 'utf8');
+    git(unborn, ['add', 'hello.txt']);
+    const tUnborn = writeTranscript(art, [{ step_index: 0, type: 'USER_INPUT', content: 'unborn repo collect' }]);
+    const uRes = await runCollect({ cwd: unborn, 'artifact-dir': art, transcript: tUnborn, slug: 'unborn' }, ISOLATED_ENV);
+    assert.equal(uRes.contract.workspace.isGitRepo, true);
+    assert.equal(uRes.contract.workspace.headSha, null);
+
+    // 2. Local bare upstream with ahead=1, quoted spaced file path, and short+full same-SHA ledger cache hit
+    git(bare, ['init', '--bare']);
+    git(repo, ['remote', 'add', 'origin', bare]);
+    git(repo, ['push', '-u', 'origin', 'main']);
+    writeFileSync(join(repo, 'src', 'space name.js'), 'export const s = 1;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'ahead commit']);
+    const fullSha = git(repo, ['rev-parse', 'HEAD']);
+    const shortSha = git(repo, ['rev-parse', '--short', 'HEAD']);
+    // Modify spaced file so porcelain path is quoted
+    writeFileSync(join(repo, 'src', 'space name.js'), 'export const s = 2;\n', 'utf8');
+
+    const artUp = makeTempDir('handoff-up-art-');
+    try {
+      const ledgerPath = join(artUp, 'scratch', 'plan-ledger.md');
+      mkdirSync(dirname(ledgerPath), { recursive: true });
+      writeFileSync(ledgerPath, `# Ledger\n## Wave 1\n- [x] Shipped (commit ${shortSha}, full ${fullSha})\n`, 'utf8');
+      const tUp = writeTranscript(artUp, [{ step_index: 0, type: 'USER_INPUT', content: 'upstream collect' }]);
+      const cRes = await runCollect({ cwd: repo, 'artifact-dir': artUp, transcript: tUp, slug: 'up' }, ISOLATED_ENV);
+      assert.match(readFileSync(cRes.handoffPath, 'utf8'), /领先上游 1，落后 0/);
+      assert.ok(cRes.contract.workspace.dirtyFileHashes['src/space name.js']?.startsWith('sha256:'));
+
+      const sRes = runSummary({ cwd: repo, 'artifact-dir': artUp, transcript: tUp }, ISOLATED_ENV);
+      assert.equal(sRes.ledger.verifiedCommitRefs.length, 2);
+      assert.equal(sRes.ledger.phantomCommitRefs.length, 0);
+    } finally {
+      rmSync(artUp, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(unborn, { recursive: true, force: true });
+    rmSync(bare, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(art, { recursive: true, force: true });
+  }
+});
+
+test('v4.0 Wave 1: slim collect CLI stdout vs --full-json, review summary fields, turn-deduped hotReadFiles Top 5 & zero staleTargets pollution', async () => {
+  const repo = createSampleRepo();
+  const art = makeTempDir('handoff-w1-art-');
+  try {
+    mkdirSync(join(repo, 'local'), { recursive: true });
+    const files = ['src/r1.js', 'src/r2.js', 'src/r3.js', 'src/r4.js', 'src/r5.js', 'src/r6.js', 'src/paginated.js', 'src/dirty-only.js'];
+    for (const f of files) writeFileSync(join(repo, f), `export const name = '${f}';\n`, 'utf8');
+    writeFileSync(join(repo, 'local', 'ignored.md'), '# ignored\n', 'utf8');
+    git(repo, ['add', 'src']);
+    git(repo, ['commit', '-m', 'add read targets']);
+
+    // Modify src/dirty-only.js externally (no edit_file) so it is dirty in git status; edit src/app.js via edit_file
+    writeFileSync(join(repo, 'src', 'dirty-only.js'), 'export const name = "dirty";\n', 'utf8');
+    const abs = (rel) => JSON.stringify(join(repo, rel));
+    const entries = [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-27T01:00:00Z', content: 'Wave 1 slim collect and hotReadFiles' },
+      // Turn 1: paginated 4 reads of src/paginated.js in ONE turn (must count as 1 turn -> excluded!) + reads of candidates
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: '2026-12-27T01:01:00Z',
+        tool_calls: [
+          { name: 'read_file', args: { Path: abs('src/paginated.js'), StartLine: '1', EndLine: '10' } },
+          { name: 'read_file', args: { Path: abs('src/paginated.js'), StartLine: '11', EndLine: '20' } },
+          { name: 'read_file', args: { Path: abs('src/paginated.js'), StartLine: '21', EndLine: '30' } },
+          { name: 'read_file', args: { Path: abs('src/paginated.js'), StartLine: '31', EndLine: '40' } },
+          { name: 'read_file', args: { Path: abs('src/r1.js') } },
+          { name: 'read_file', args: { Path: abs('src/r2.js') } },
+          { name: 'read_file', args: { Path: abs('src/r3.js') } },
+          { name: 'read_file', args: { Path: abs('src/r4.js') } },
+          { name: 'read_file', args: { Path: abs('src/r5.js') } },
+          { name: 'read_file', args: { Path: abs('src/r6.js') } },
+          { name: 'read_file', args: { Path: abs('src/app.js') } },
+          { name: 'read_file', args: { Path: abs('src/dirty-only.js') } },
+          { name: 'read_file', args: { Path: abs('local/ignored.md') } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node --test fail.test.mjs'), toolSummary: 'Fail check' } },
+        ],
+      },
+      ...Array.from({ length: 13 }, (_, k) => ({ step_index: 2 + k, type: 'GENERIC', status: 'DONE', content: 'ok' })),
+      { step_index: 15, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'Command exited with code 1\nFAIL' },
+      // Turn 2: second distinct turn reading r1..r6, app.js (edited), dirty-only.js, ignored.md + running a test before edit
+      {
+        step_index: 20,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: '2026-12-27T01:02:00Z',
+        tool_calls: [
+          { name: 'read_file', args: { Path: abs('src/r1.js') } },
+          { name: 'read_file', args: { Path: abs('src/r2.js') } },
+          { name: 'read_file', args: { Path: abs('src/r3.js') } },
+          { name: 'read_file', args: { Path: abs('src/r4.js') } },
+          { name: 'read_file', args: { Path: abs('src/r5.js') } },
+          { name: 'read_file', args: { Path: abs('src/r6.js') } },
+          { name: 'read_file', args: { Path: abs('src/app.js') } },
+          { name: 'read_file', args: { Path: abs('src/dirty-only.js') } },
+          { name: 'read_file', args: { Path: abs('local/ignored.md') } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node --test stale.test.mjs'), toolSummary: 'Stale check' } },
+        ],
+      },
+      ...Array.from({ length: 9 }, (_, k) => ({ step_index: 21 + k, type: 'GENERIC', status: 'DONE', content: 'ok' })),
+      { step_index: 30, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'Command exited with code 0\nPASS' },
+      // Turn 3: 3rd turn for r2.js (wins #1 with 3 turns) + extra read of r1.js (3 turns too, 2 reads in turn 3 -> wins #1) + edit src/app.js (makes stale.test.mjs STALE & excludes app.js)
+      {
+        step_index: 40,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: '2026-12-27T01:03:00Z',
+        tool_calls: [
+          { name: 'read_file', args: { Path: abs('src/r2.js') } },
+          { name: 'read_file', args: { Path: abs('src/r1.js') } },
+          { name: 'read_file', args: { Path: abs('src/r1.js') } },
+          { name: 'edit_file', args: { Path: abs('src/app.js') } },
+        ],
+      },
+      ...Array.from({ length: 4 }, (_, k) => ({ step_index: 41 + k, type: 'GENERIC', status: 'DONE', content: 'ok' })),
+      { step_index: 50, type: 'CHECKPOINT', content: '# Resuming 1' },
+      { step_index: 60, type: 'CHECKPOINT', content: '# Resuming 2' },
+    ];
+    const tPath = writeTranscript(art, entries);
+
+    // 1. Default slim CLI output strips dirtyFileHashes & statusPorcelain, exposes summary & dirtyCount
+    const slimProc = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'collect', '--cwd', repo, '--artifact-dir', art, '--transcript', tPath, '--conversation-id', 'w1-conv', '--slug', 'w1'],
+      { env: buildSubprocessEnv(), timeout: 20000 },
+    );
+    assert.equal(slimProc.status, 0, slimProc.stderr);
+    const slimJson = JSON.parse(slimProc.stdout);
+    assert.equal(slimJson.gitCleanAfterWrite, true);
+    assert.equal('dirtyFileHashes' in slimJson.contract.workspace, false, 'slim CLI collect MUST omit dirtyFileHashes');
+    assert.equal('statusPorcelain' in slimJson.contract.workspace, false, 'slim CLI collect MUST omit statusPorcelain');
+    assert.equal(slimJson.contract.workspace.dirtyCount, 1);
+    assert.equal(slimJson.contract.source.conversationId, 'w1-conv');
+    assert.equal(slimJson.summary.compactions, 2);
+    assert.equal(slimJson.summary.hasPinnedNotes, false);
+    assert.equal(slimJson.summary.requiresCheckpointReview, true);
+    assert.equal(slimJson.summary.dirtyCount, 1);
+    assert.ok(slimJson.summary.staleCommands.some((c) => c.summary === 'Stale check'));
+    assert.ok(slimJson.summary.failedCommands.some((c) => c.summary === 'Fail check'));
+    assert.deepEqual(
+      slimJson.summary.hotReadFiles.map((f) => [f.path, f.turns, f.reads]),
+      [
+        ['src/r1.js', 3, 4],
+        ['src/r2.js', 3, 3],
+        ['src/r3.js', 2, 2],
+        ['src/r4.js', 2, 2],
+        ['src/r5.js', 2, 2],
+      ],
+      'hotReadFiles must dedupe same-turn paginated reads, exclude edited/dirty/ignored files, and keep Top 5 sorted by turns > reads > path',
+    );
+
+    const md = readFileSync(slimJson.handoffPath, 'utf8');
+    assert.match(md, /### 高频精读参考文件（未修改，Top 5，按不同回合去重）/);
+    assert.match(md, /`src\/r1\.js`（跨 3 个回合精读，共 4 次 `read_file`）/);
+    assert.equal(md.includes('`src/paginated.js`'), false);
+    assert.equal(md.includes('`src/r6.js`'), false);
+
+    // 2. Verify hotReadFiles in Section 1 does NOT pollute extractReferencedRepoFiles or resume staleTargets!
+    assert.equal(extractReferencedRepoFiles(md, repo).includes('src/r1.js'), false);
+    writeFileSync(join(repo, 'src', 'r1.js'), 'export const name = "changed-ref";\n', 'utf8');
+    const resCheck = runResume(slimJson.handoffPath, { cwd: repo, 'no-adopt': true }, ISOLATED_ENV);
+    assert.equal(resCheck.ok, true);
+    assert.equal(resCheck.staleTargets.includes('src/r1.js'), false, 'modifying a hotReadFiles reference MUST NOT trigger staleTargets false alarm');
+
+    // 3. --full-json flag preserves full dirtyFileHashes & statusPorcelain
+    const fullProc = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'collect', '--cwd', repo, '--artifact-dir', art, '--transcript', tPath, '--conversation-id', 'w1-conv', '--full-json'],
+      { env: buildSubprocessEnv(), timeout: 20000 },
+    );
+    assert.equal(fullProc.status, 0, fullProc.stderr);
+    const fullJson = JSON.parse(fullProc.stdout);
+    assert.ok(fullJson.contract.workspace.dirtyFileHashes['src/dirty-only.js']?.startsWith('sha256:'));
+    assert.ok(Array.isArray(fullJson.contract.workspace.statusPorcelain));
+
+    // 4. Wave 1 P1 regressions: rename old path excluded, cross-repo external edit does NOT falsely exclude repo file,
+    //    whitespace-padded / non-string read_file Path hygiene, requiresCheckpointReview=false branches & openLedgerCount, non-Git hotReadFiles=[]
+    const repo2 = createSampleRepo();
+    const otherDir = makeTempDir('handoff-w1-other-');
+    const art2 = makeTempDir('handoff-w1-art2-');
+    const nonGit2 = makeTempDir('handoff-w1-nongit-');
+    try {
+      mkdirSync(join(repo2, 'src'), { recursive: true });
+      mkdirSync(join(otherDir, 'src'), { recursive: true });
+      writeFileSync(join(repo2, 'src', 'keep.js'), 'export const k = 1;\n', 'utf8');
+      writeFileSync(join(repo2, 'src', 'old-name.js'), 'export const old = 1;\n', 'utf8');
+      writeFileSync(join(repo2, 'plan-ledger.md'), '# stray ledger\n', 'utf8');
+      git(repo2, ['add', '.']);
+      git(repo2, ['commit', '-m', 'add p1 targets']);
+      // Stage git rename: R  src/old-name.js -> src/new-name.js (without edit_file!)
+      git(repo2, ['mv', 'src/old-name.js', 'src/new-name.js']);
+
+      const keepPathPosix = join(repo2, 'src', 'keep.js').replace(/\\/g, '/');
+      const keepPathAltCase = process.platform === 'win32' ? join(repo2, 'SRC', 'KEEP.JS') : join(repo2, 'src', 'keep.js');
+      const oldNameAbs = join(repo2, 'src', 'old-name.js');
+      const outsideSameRel = join(process.cwd(), 'src', 'keep.js');
+      const paddedPath = `  ${join(repo2, 'src', 'other.js')}  `;
+
+      const t2 = writeTranscript(art2, [
+        { step_index: 0, type: 'USER_INPUT', content: 'Wave 1 P1 regression checks' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          tool_calls: [
+            { name: 'read_file', args: { Path: JSON.stringify(keepPathPosix) } },
+            { name: 'read_file', args: { Path: JSON.stringify(oldNameAbs) } },
+            { name: 'read_file', args: { Path: JSON.stringify(join(repo2, 'plan-ledger.md')) } },
+            { name: 'read_file', args: { Path: JSON.stringify(paddedPath) } },
+            { name: 'read_file', args: { Path: 12345 } },
+            { name: 'edit_file', args: { Path: JSON.stringify(outsideSameRel) } },
+          ],
+        },
+        ...Array.from({ length: 6 }, (_, k) => ({ step_index: 2 + k, type: 'GENERIC', status: 'DONE', content: 'ok' })),
+        {
+          step_index: 10,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          tool_calls: [
+            { name: 'read_file', args: { Path: JSON.stringify(keepPathAltCase) } },
+            { name: 'read_file', args: { Path: JSON.stringify(oldNameAbs) } },
+            { name: 'read_file', args: { Path: JSON.stringify(join(repo2, 'plan-ledger.md')) } },
+            { name: 'read_file', args: { Path: JSON.stringify(paddedPath) } },
+          ],
+        },
+        ...Array.from({ length: 4 }, (_, k) => ({ step_index: 11 + k, type: 'GENERIC', status: 'DONE', content: 'ok' })),
+        { step_index: 20, type: 'CHECKPOINT', content: '# Resuming 1' },
+      ]);
+
+      // Compactions=1 without pinnedNotes -> requiresCheckpointReview MUST be false
+      const c1 = await runCollect({ cwd: repo2, 'artifact-dir': art2, transcript: t2, 'conversation-id': 'w1-p1-a' }, ISOLATED_ENV);
+      assert.equal(c1.summary.compactions, 1);
+      assert.equal(c1.summary.requiresCheckpointReview, false, 'compactions < 2 MUST keep requiresCheckpointReview=false');
+      assert.equal(c1.summary.openLedgerCount, 0);
+      assert.deepEqual(
+        c1.summary.hotReadFiles.map((f) => f.path),
+        ['src/keep.js', 'src/other.js'],
+        'must exclude renamed source src/old-name.js & plan-ledger.md, trim padded path cleanly, and NOT falsely exclude src/keep.js due to outside edit',
+      );
+
+      // Compactions=2 WITH pinnedNotes & open+unmarked ledger -> requiresCheckpointReview MUST be false & openLedgerCount === 2
+      appendFileSync(t2, `${JSON.stringify({ step_index: 30, type: 'CHECKPOINT', content: '# Resuming 2' })}\n`, 'utf8');
+      const lp2 = join(art2, 'scratch', 'plan-ledger.md');
+      mkdirSync(dirname(lp2), { recursive: true });
+      writeFileSync(lp2, '# Ledger\n## 关键拍板与排雷\n- Pitfall A\n## Wave 1\n- [ ] Todo 1\n- Unmarked 2\n- [x] Done\n', 'utf8');
+      const c2 = await runCollect({ cwd: repo2, 'artifact-dir': art2, transcript: t2, 'conversation-id': 'w1-p1-b' }, ISOLATED_ENV);
+      assert.equal(c2.summary.compactions, 2);
+      assert.equal(c2.summary.hasPinnedNotes, true);
+      assert.equal(c2.summary.requiresCheckpointReview, false, 'compactions >= 2 WITH pinnedNotes MUST keep requiresCheckpointReview=false');
+      assert.equal(c2.summary.openLedgerCount, 2, 'openLedgerCount must sum openCount + unmarkedCount');
+
+      // Non-Git directory safely yields empty hotReadFiles
+      const cNonGit = await runCollect({ cwd: nonGit2, 'artifact-dir': art2, transcript: t2, 'conversation-id': 'w1-p1-c' }, ISOLATED_ENV);
+      assert.deepEqual(cNonGit.summary.hotReadFiles, []);
+    } finally {
+      rmSync(repo2, { recursive: true, force: true });
+      rmSync(otherDir, { recursive: true, force: true });
+      rmSync(art2, { recursive: true, force: true });
+      rmSync(nonGit2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(art, { recursive: true, force: true });
+  }
+});
+
+test('v4.0 Wave 2: turn-window step_index pairing, verify/other split (incl. other FAIL->PASS), cmdKey normalization & cross-hop Swarm/subagent notice', async () => {
+  const repo = createSampleRepo();
+  const art0 = makeTempDir('handoff-w2-art0-');
+  const art1 = makeTempDir('handoff-w2-art1-');
+  try {
+    const tBase = Date.now() + 60_000;
+    const relIso = (sec) => new Date(tBase + sec * 1000).toISOString();
+    // 1. Interleaved SYSTEM_MESSAGE inside parallel tool_calls + skipped step_index + verify/other split + cd prefix normalization
+    const t0 = writeTranscript(art0, [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(0), content: 'Wave 2 pairing and command split' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(10),
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Scout', Prompt: 'scan' } },
+          { name: 'swarm', args: { action: 'add', name: 'worker1', brief: 'fix' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('mkdir -p tmp_dir'), toolSummary: 'Create temp dir' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('git push origin main'), toolSummary: 'Push branch' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('cd repo && node --test alpha.test.mjs'), toolSummary: 'Run alpha A' } },
+        ],
+      },
+      // Interleaved async SYSTEM_MESSAGE right before GENERIC tool outputs (would break old entries[i+1+k] indexing!)
+      { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'async notice' },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'subagent started' },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'swarm added' },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'Command exited with code 0' },
+      { step_index: 6, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'Command exited with code 1\nrejected non-fast-forward' },
+      { step_index: 7, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'Command exited with code 1\nFAIL alpha' },
+      // Turn 2: retry `git push origin main` PASS (clears other FAIL without masquerading as verify PASS) + retry `node --test alpha.test.mjs` PASS (matches `cd repo && ...` via normalized cmdKey!) + another subagent
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(20),
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Audit', Prompt: 'audit' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('git push origin main'), toolSummary: 'Push retry' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node --test alpha.test.mjs'), toolSummary: 'Run alpha B' } },
+        ],
+      },
+      { step_index: 11, type: 'GENERIC', status: 'DONE', content: 'audit started' },
+      { step_index: 12, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'Command exited with code 0' },
+      { step_index: 13, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'Command exited with code 0\nPASS alpha' },
+    ]);
+
+    const prov0 = extractTranscriptProvenance(t0, { isGitRepo: true, repoRoot: repo, maxDirtyMtimeMs: null, headCommitTsMs: null });
+    assert.deepEqual(prov0.delegations, { subagents: 2, swarmCalls: 1 });
+    assert.equal(prov0.commandEvidence.length, 1, 'other PASS (mkdir & retried git push) must not clutter verify commandEvidence, and cd-prefixed alpha.test.mjs must dedup with plain alpha.test.mjs');
+    assert.equal(prov0.commandEvidence[0].summary, 'Run alpha B');
+    assert.equal(prov0.commandEvidence[0].status, 'PASS');
+    assert.equal(prov0.commandEvidence[0].category, 'verify');
+    assert.equal(prov0.recoveredFailures.length, 2, 'both retried git push and retried alpha.test.mjs should be captured in recoveredFailures');
+
+    // Also verify an unrecovered `other` FAIL IS preserved in commandEvidence & failedOrIncomplete!
+    const tFailOther = writeTranscript(join(art0, 'fail-other'), [
+      { step_index: 0, type: 'USER_INPUT', content: 'failing other op' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('rm -rf /nonexistent-locked'), toolSummary: 'Clean dir' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'permission denied' },
+    ]);
+    const provFailOther = extractTranscriptProvenance(tFailOther, null);
+    assert.equal(provFailOther.commandEvidence.length, 1);
+    assert.equal(provFailOther.commandEvidence[0].category, 'other');
+    assert.equal(provFailOther.commandEvidence[0].status, 'FAIL');
+
+    // Partial GENERIC turn (k=0 emitted ERROR_MESSAGE at step 2, k=1 emitted GENERIC at step 3) must pair k=1 via exact step_index without shifting left onto k=0!
+    const tPartialErr = writeTranscript(join(art0, 'partial-err'), [
+      { step_index: 0, type: 'USER_INPUT', content: 'partial error pairing' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- first'), toolSummary: 'First errored' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- second'), toolSummary: 'Second passed' } },
+        ],
+      },
+      { step_index: 2, type: 'ERROR_MESSAGE', error: 'tool crashed' },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS second' },
+    ]);
+    const provPartial = extractTranscriptProvenance(tPartialErr, null);
+    assert.equal(provPartial.commandEvidence.length, 1);
+    assert.equal(provPartial.commandEvidence[0].summary, 'Second passed');
+    assert.equal(provPartial.commandEvidence[0].status, 'PASS');
+
+    // 2. Cross-hop Swarm / subagent honest notice:
+    //    Hop 0 had delegations (subagents=2, swarmCalls=1); Hop 1 has 0 delegations.
+    //    - Case A (clean + freshPass, 0 otherBranchCommits): notice MUST stay silent!
+    const h0 = await runCollect({ cwd: repo, 'artifact-dir': art0, transcript: t0, 'conversation-id': 'w2-h0' }, ISOLATED_ENV);
+    const t1Quiet = writeTranscript(art1, [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(40), content: h0.startupPrompt },
+    ]);
+    const sumQuiet = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1Quiet, 'conversation-id': 'w2-h1' }, ISOLATED_ENV);
+    assert.deepEqual(sumQuiet.chain.delegations, { subagents: 2, swarmCalls: 1 }, 'delegations must aggregate across all hops');
+    assert.equal(sumQuiet.verification.freshPass.length, 1);
+    assert.equal(sumQuiet.verification.otherPassedCount, 2, 'mkdir & retried git push counted in otherPassedCount, not freshPass');
+    assert.equal(
+      sumQuiet.evidenceBoundaries.unverifiedOrIncomplete.some((u) => u.includes('多代理协作提示')),
+      false,
+      'delegation notice MUST stay silent when freshPass > 0 and otherBranchCommits === 0',
+    );
+
+    //    - Case B (a commit lands after Hop 0 without main transcript commit -> Hop 0 test becomes stale -> freshPass=0): notice MUST fire!
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 42;\n', 'utf8');
+    git(repo, ['add', 'src/app.js']);
+    git(repo, ['commit', '-m', 'worker commit']);
+    const sumWarn = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1Quiet, 'conversation-id': 'w2-h1' }, ISOLATED_ENV);
+    assert.equal(sumWarn.verification.freshPass.length, 0);
+    assert.ok(
+      sumWarn.evidenceBoundaries.unverifiedOrIncomplete.some((u) => u.includes('多代理协作提示') && u.includes('子代理 ×2') && u.includes('Swarm ×1')),
+      'delegation notice MUST appear when delegations > 0 and freshPass === 0 (or otherBranchCommits > 0)',
+    );
+
+    // 3. Wave 2 P0/P1 counterexample regressions:
+    // 3a. P0-1: Mixed SYSTEM_MESSAGE + ERROR_MESSAGE (both orders) & missing step_index + ERROR_MESSAGE must NEVER fabricate PASS or swallow FAIL
+    const tMix1 = writeTranscript(join(art0, 'mix-1'), [
+      { step_index: 0, type: 'USER_INPUT', content: 'mix 1' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- a'), toolSummary: 'Cmd A' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- b'), toolSummary: 'Cmd B crashed' } },
+        ],
+      },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'async' },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS A' },
+      { step_index: 4, type: 'ERROR_MESSAGE', error: 'B crashed' },
+    ]);
+    const pMix1 = extractTranscriptProvenance(tMix1, null);
+    assert.deepEqual(pMix1.commandEvidence.map((c) => [c.summary, c.status]), [['Cmd A', 'PASS']], 'P0-1: crashed Cmd B must NOT steal Cmd A PASS');
+
+    const tMix2 = writeTranscript(join(art0, 'mix-2'), [
+      { step_index: 0, type: 'USER_INPUT', content: 'mix 2' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- a'), toolSummary: 'Cmd A crashed' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- b'), toolSummary: 'Cmd B failed' } },
+        ],
+      },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'async' },
+      { step_index: 3, type: 'ERROR_MESSAGE', error: 'A crashed' },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'FAIL B' },
+    ]);
+    const pMix2 = extractTranscriptProvenance(tMix2, null);
+    assert.deepEqual(pMix2.commandEvidence.map((c) => [c.summary, c.status]), [['Cmd B failed', 'FAIL']], 'P0-1: Cmd B FAIL must NOT be swallowed after SYSTEM_MESSAGE + ERROR_MESSAGE');
+
+    const tNoStepErr = writeTranscript(join(art0, 'nostep-err'), [
+      { type: 'USER_INPUT', content: 'no step index' },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- a'), toolSummary: 'NoStep A crashed' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test -- b'), toolSummary: 'NoStep B passed' } },
+        ],
+      },
+      { type: 'ERROR_MESSAGE', error: 'A crashed' },
+      { type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS B' },
+    ]);
+    const pNoStep = extractTranscriptProvenance(tNoStepErr, null);
+    assert.deepEqual(pNoStep.commandEvidence.map((c) => [c.summary, c.status]), [['NoStep B passed', 'PASS']], 'P0-1: missing step_index + ERROR_MESSAGE must NOT shift Cmd B PASS onto Cmd A');
+
+    // 3b. P0-2: git add tests/... && git commit keeps prior test FRESH (not STALE) & not in commandEvidence;
+    //     read-only `git diff tests/...` & `cat scripts/test-quality.mjs` stay read-only;
+    //     `cd /d "D:\My Project\build" && git push origin main` stays `other` (not verify);
+    //     removed 3 private tokens stay `other`; bare `cd repo &&` does not collapse cmdKey to empty string!
+    const tP02 = writeTranscript(join(art0, 'p02'), [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(0), content: 'p02 checks' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: relIso(10),
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: JSON.stringify('git diff tests/handoff-kit.test.mjs'), toolSummary: 'Diff tests' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('cat scripts/test-quality.mjs'), toolSummary: 'Cat test script' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('cd /d "D:\\My Project\\build" && Set-Location \'sub\'; git push origin main'), toolSummary: 'Push from build dir' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('python scripts/run_device_gates.py'), toolSummary: 'Removed private 1' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('python scripts/lock3_visual_gate.py'), toolSummary: 'Removed private 2' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node scripts/design-tokens.mjs'), toolSummary: 'Removed private 3' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('cd "/bad/dir";'), toolSummary: 'Empty cd fail' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node --test tests/real.test.mjs'), toolSummary: 'Real test' } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'diff' },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'cat' },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'pushed' },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'ok1' },
+      { step_index: 6, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'ok2' },
+      { step_index: 7, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'ok3' },
+      { step_index: 8, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'no such dir' },
+      { step_index: 9, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS real' },
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: relIso(15),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('git add tests/handoff-kit.test.mjs && git commit -m "test: update"'), toolSummary: 'Commit tests' } }],
+      },
+      { step_index: 11, type: 'GENERIC', status: 'DONE', created_at: relIso(16), exit_code: 0, content: '[main abcdef1] test: update' },
+    ]);
+    const pP02 = extractTranscriptProvenance(tP02, { isGitRepo: true, repoRoot: repo, maxDirtyMtimeMs: null, headCommitTsMs: Date.parse(relIso(16)) }, { includeAllCommands: true });
+    assert.deepEqual(
+      pP02.commandEvidence.map((c) => [c.summary, c.category, c.status, c.stale]),
+      [
+        ['Empty cd fail', 'other', 'FAIL', false],
+        ['Real test', 'verify', 'PASS', false],
+      ],
+      'P0-2: git diff/cat stay read-only, build-dir cd+git push & removed private scripts stay other, and git add tests/... && git commit must keep Real test FRESH',
+    );
+    assert.ok(pP02.commandEvidence[0].cmdKey.length > 0, 'P1-2: bare cd command must not collapse cmdKey to empty string');
+    assert.equal(pP02.allCommands.find((c) => c.summary === 'Removed private 3').category, 'other');
+
+    // 3c. P1-1 & P1-2: other CANCELED -> PASS clears failedOrIncomplete in summary; other FAIL -> PASS -> FAIL revokes recoveredFailures;
+    //     both hops having non-zero delegations sum accurately AND otherBranchCommits > 0 with freshPass > 0 triggers delegation notice!
+    const aggOther = aggregateCrossHopVerification(
+      [
+        {
+          hopIndex: 0,
+          hop: 0,
+          isCurrent: true,
+          commands: [
+            { startStep: 1, cmdKey: 'git push', cmd: 'git push', summary: 'Push canceled', category: 'other', status: 'CANCELED', exitCode: null },
+            { startStep: 2, cmdKey: 'git push', cmd: 'git push', summary: 'Push ok', category: 'other', status: 'PASS', exitCode: 0 },
+            { startStep: 3, cmdKey: 'rm -rf dist', cmd: 'rm -rf dist', summary: 'Rm fail 1', category: 'other', status: 'FAIL', exitCode: 1 },
+            { startStep: 4, cmdKey: 'rm -rf dist', cmd: 'rm -rf dist', summary: 'Rm ok', category: 'other', status: 'PASS', exitCode: 0 },
+            { startStep: 5, cmdKey: 'rm -rf dist', cmd: 'rm -rf dist', summary: 'Rm fail 2', category: 'other', status: 'FAIL', exitCode: 1 },
+          ],
+        },
+      ],
+      { headSha: null, statusPorcelain: [], dirtyFileHashes: {} },
+    );
+    assert.deepEqual(aggOther.failedOrIncomplete.map((c) => c.summary), ['Rm fail 2'], 'P1-1: retried other CANCELED->PASS must clear from failedOrIncomplete while regressed FAIL->PASS->FAIL remains');
+    assert.equal(aggOther.recoveredFailures.length, 0, 'other FAIL->PASS->FAIL must revoke recoveredFailures');
+    assert.equal(aggOther.freshPass.length, 0);
+
+    // Dual-hop delegation addition + otherBranchCommits > 0 WITH freshPass > 0
+    writeFileSync(join(repo, 'src', 'other.js'), 'export const other = 99;\n', 'utf8');
+    git(repo, ['add', 'src/other.js']);
+    git(repo, ['commit', '-m', 'main chain commit']);
+    const mainSha = git(repo, ['rev-parse', '--short', 'HEAD']);
+    const t1Both = writeTranscript(join(art1, 'both'), [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(50), content: h0.startupPrompt },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(60),
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'R2', Prompt: 'check' } },
+          { name: 'swarm', args: { action: 'status' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('git commit -m "main chain commit"'), toolSummary: 'Commit main' } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('node --test fresh-final.test.mjs'), toolSummary: 'Final verify' } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'sub' },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'swarm' },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', exit_code: 0, content: `[main ${mainSha}] main chain commit` },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS final' },
+    ]);
+    const sumBoth = runSummary({ cwd: repo, 'artifact-dir': join(art1, 'both'), transcript: t1Both, 'conversation-id': 'w2-h1b' }, ISOLATED_ENV);
+    assert.deepEqual(sumBoth.chain.delegations, { subagents: 3, swarmCalls: 2 }, 'delegations must sum non-zero counts across Hop 0 + Hop 1');
+    assert.equal(sumBoth.verification.freshPass.length, 1);
+    assert.equal(sumBoth.git.otherBranchCommits.length, 1);
+    assert.ok(
+      sumBoth.evidenceBoundaries.unverifiedOrIncomplete.some((u) => u.includes('多代理协作提示') && u.includes('子代理 ×3') && u.includes('Swarm ×2')),
+      'otherBranchCommits > 0 MUST trigger delegation notice even when freshPass > 0',
+    );
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(art0, { recursive: true, force: true });
+    rmSync(art1, { recursive: true, force: true });
+  }
+});
+
+test('v4.0 Wave 3: bounded head peek (>64KB), 256KB streaming UTF-8 CHECKPOINT scan, sandbox metadataWarning, multi-client brain probe, 6-type schemaWarning & redirect non-readonly', async () => {
+  const repo = createSampleRepo();
+  const artParent = makeTempDir('handoff-w3-parent-');
+  const artChild = makeTempDir('handoff-w3-child-');
+  const fakeHome = makeTempDir('handoff-w3-home-');
+  try {
+    // 1. Bounded head peek (>64KB Turn 0 with Chinese UTF-8 across 64KB boundary) + 256KB chunk-straddling UTF-8 CHECKPOINT scan (no trailing newline)
+    const tParent = writeTranscript(artParent, [{ step_index: 0, type: 'USER_INPUT', content: 'Parent hop 0' }]);
+    const hParent = await runCollect({ cwd: repo, 'artifact-dir': artParent, transcript: tParent, 'conversation-id': 'w3-p' }, ISOLATED_ENV);
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 2;\n', 'utf8');
+    git(repo, ['add', 'src/app.js']);
+    git(repo, ['commit', '-m', 'child commit after parent']);
+
+    const hugeTurn0 = `${hParent.startupPrompt}\n${'中文填充块'.repeat(6000)}`; // ~90KB UTF-8 > 64KB initial peek window
+    const tChild = writeTranscript(artChild, [
+      { step_index: 0, type: 'USER_INPUT', content: hugeTurn0 },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('echo bad > src/app.js'), toolSummary: 'Redirect write' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 1, content: 'redirect denied' },
+    ]);
+    // Write a >520KB transcript_full.jsonl with:
+    //  - Line 2: `"CHECKPOINT"` token ITSELF split exactly across the 256KB chunk boundary (tests tailWindow!), CRLF endings, Chinese UTF-8 straddling
+    //  - Line 3: >8MB oversized line (exercises MAX_CHECKPOINT_LINE_BYTES skip & state reset!)
+    //  - Line 4: EOF CHECKPOINT without trailing \n (verifies lineNo reset & EOF flush)
+    const fullPath = join(artChild, '.system_generated', 'logs', 'transcript_full.jsonl');
+    const cpPrefix = '{"step_index":20,"type":';
+    const targetSplitOffset = 256 * 1024 - Buffer.byteLength(cpPrefix, 'utf8') - 5; // splits `"CHECK` | `POINT"` across 256KB boundary!
+    const padHeader = '{"step_index":1,"type":"GENERIC","content":"';
+    const padFooter = '"}\r\n';
+    const padFillLen = targetSplitOffset - Buffer.byteLength(padHeader, 'utf8') - Buffer.byteLength(padFooter, 'utf8');
+    const padLine = `${padHeader}${'A'.repeat(padFillLen)}${padFooter}`;
+    const cpLine1 = `${cpPrefix}"CHECKPOINT","created_at":"2026-12-27T01:00:00Z","content":"# 压缩摘要一：${'排雷细节中文'.repeat(3000)}"}\r\n`;
+    const hugeLine = `${JSON.stringify({ step_index: 25, type: 'GENERIC', content: 'B'.repeat(8 * 1024 * 1024 + 2048) })}\r\n`;
+    const cpLine2 = JSON.stringify({ step_index: 40, type: 'CHECKPOINT', created_at: '2026-12-27T02:00:00Z', content: '# 压缩摘要二：末行无换行' });
+    writeFileSync(fullPath, `${padLine}${cpLine1}${hugeLine}${cpLine2}`, 'utf8'); // intentionally no trailing \n on EOF line
+
+    // 2. Sandbox metadataWarning when LS env vars are configured but fetch rejects (and silent when LS env absent)
+    const failingFetch = async () => { throw new Error('Port not allowed for HTTP'); };
+    const envWithLs = { ...ISOLATED_ENV, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+    const colWarn = await runCollect(
+      { cwd: repo, 'artifact-dir': artChild, transcript: tChild, 'conversation-id': 'w3-child' },
+      envWithLs,
+      { fetch: failingFetch },
+    );
+    assert.match(colWarn.summary.metadataWarning || '', /GetConversation failed \(800ms timeout/);
+    assert.equal(colWarn.summary.schemaWarning, undefined);
+    // Verify parentHeadSha was found via >64KB expanded head peek (branchCommits uses parentHeadSha..HEAD!)
+    const childMd = readFileSync(colWarn.handoffPath, 'utf8');
+    assert.match(childMd, /child commit after parent/);
+    assert.match(childMd, /CP#1@L2\(step 20,/);
+    assert.match(childMd, /CP#2@L4\(step 40,/);
+    // Verify redirect command `echo bad > src/app.js` was NOT skipped as read-only
+    assert.ok(colWarn.summary.failedCommands.some((c) => c.summary === 'Redirect write'));
+
+    // Offline (no LS env) -> no metadataWarning
+    const colOffline = await runCollect({ cwd: repo, 'artifact-dir': artChild, transcript: tChild, 'conversation-id': 'w3-child' }, ISOLATED_ENV);
+    assert.equal(colOffline.summary.metadataWarning, undefined);
+
+    // 3. 6-type schemaWarning on unknown/corrupt non-empty transcript, and NO false alarm on valid subagent SYSTEM_MESSAGE transcript
+    const artSchema = makeTempDir('handoff-w3-schema-');
+    try {
+      const badLogsDir = join(artSchema, '.system_generated', 'logs');
+      mkdirSync(badLogsDir, { recursive: true });
+      const badT = join(badLogsDir, 'transcript.jsonl');
+      writeFileSync(badT, '{"type":"FUTURE_V9_EVENT","foo":1}\nnot-json-line\n', 'utf8');
+      const badCol = await runCollect({ cwd: repo, 'artifact-dir': artSchema, transcript: badT, 'conversation-id': 'w3-bad' }, ISOLATED_ENV);
+      assert.match(badCol.summary.schemaWarning || '', /Unrecognized transcript format/);
+      const badStatus = runStatus({ cwd: repo, 'artifact-dir': artSchema, transcript: badT }, ISOLATED_ENV);
+      assert.match(badStatus.schemaWarning || '', /Unrecognized transcript format/);
+      const badSum = runSummary({ cwd: repo, 'artifact-dir': artSchema, transcript: badT }, ISOLATED_ENV);
+      assert.ok(badSum.warnings.some((w) => w.includes('Unrecognized transcript format')));
+
+      const subOnlyT = join(badLogsDir, 'sub-only.jsonl');
+      writeFileSync(subOnlyT, `${JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'sub' })}\n`, 'utf8');
+      assert.equal(extractTranscriptProvenance(subOnlyT, null).schemaWarning, null, 'valid SYSTEM_MESSAGE-only subagent log must NOT emit schemaWarning');
+    } finally {
+      rmSync(artSchema, { recursive: true, force: true });
+    }
+
+    // 4. Multi-client default directory probe: both `.gemini/antigravity` (empty) and `.gemini/antigravity-cli/brain/<id>` exist -> must resolve antigravity-cli!
+    const multiConvId = 'w3-cli-probe-conv';
+    mkdirSync(join(fakeHome, '.gemini', 'antigravity', 'brain'), { recursive: true });
+    const cliArtDir = join(fakeHome, '.gemini', 'antigravity-cli', 'brain', multiConvId);
+    writeTranscript(cliArtDir, [
+      { step_index: 0, type: 'USER_INPUT', content: 'found in antigravity-cli' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', content: 'ok' },
+    ]);
+    const probeEnv = buildSubprocessEnv({
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      ANTIGRAVITY_CONVERSATION_ID: multiConvId,
+    });
+    delete probeEnv.ANTIGRAVITY_APP_DATA_DIR;
+    const probeProc = await spawnAsync(process.execPath, [CLI_PATH, 'status', '--cwd', repo], { env: probeEnv, timeout: 20000 });
+    assert.equal(probeProc.status, 0, probeProc.stderr);
+    const probeJson = JSON.parse(probeProc.stdout);
+    assert.ok(probeJson.transcriptPath && probeJson.transcriptPath.includes('antigravity-cli'), `expected antigravity-cli transcript, got: ${probeJson.transcriptPath}`);
+    assert.equal(probeJson.model, 'gemini-4-neon-xhigh');
+
+    // Explicit ANTIGRAVITY_APP_DATA_DIR pointing to an empty dir MUST NOT escape into antigravity-cli!
+    const emptyAppData = makeTempDir('handoff-w3-explicit-empty-');
+    try {
+      const explicitEnv = buildSubprocessEnv({
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        ANTIGRAVITY_CONVERSATION_ID: multiConvId,
+        ANTIGRAVITY_APP_DATA_DIR: emptyAppData,
+      });
+      const explicitProc = await spawnAsync(process.execPath, [CLI_PATH, 'status', '--cwd', repo], { env: explicitEnv, timeout: 20000 });
+      assert.equal(explicitProc.status, 0, explicitProc.stderr);
+      assert.equal(JSON.parse(explicitProc.stdout).transcriptPath, null, 'explicit ANTIGRAVITY_APP_DATA_DIR must NOT probe other client dirs');
+    } finally {
+      rmSync(emptyAppData, { recursive: true, force: true });
+    }
+
+    // 5. Wave 3 P1-1 regression: batched `git log --no-walk` handles short SHA ancestor + malformed `--bad` ancestor without poisoning batch timestamps
+    const artShort0 = makeTempDir('handoff-w3-short0-');
+    const artShort1 = makeTempDir('handoff-w3-short1-');
+    try {
+      const headShort = git(repo, ['rev-parse', '--short', 'HEAD']);
+      const headCommitSec = Number(git(repo, ['log', '-1', '--format=%ct', 'HEAD']));
+      // Hop 0 ran a PASS test 60s BEFORE headCommitSec -> must be detected as head_commit_newer STALE even when contract stores short SHA + sibling hop has `--bad` headSha!
+      const tS0 = writeTranscript(artShort0, [
+        { step_index: 0, type: 'USER_INPUT', created_at: new Date((headCommitSec - 70) * 1000).toISOString(), content: 'short sha hop 0' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          created_at: new Date((headCommitSec - 60) * 1000).toISOString(),
+          tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node --test short-sha.test.mjs'), toolSummary: 'Short SHA test' } }],
+        },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'PASS' },
+      ]);
+      const hS0 = await runCollect({ cwd: repo, 'artifact-dir': artShort0, transcript: tS0, 'conversation-id': 'w3-s0' }, ISOLATED_ENV);
+      // Rewrite hS0 contract headSha to 7-char short SHA
+      const s0Md = readFileSync(hS0.handoffPath, 'utf8').replace(`"headSha": "${hS0.contract.workspace.headSha}"`, `"headSha": "${headShort}"`);
+      writeFileSync(hS0.handoffPath, s0Md, 'utf8');
+
+      // Hop 1 with malformed `--bad` headSha chaining to hS0
+      const tS1 = writeTranscript(artShort1, [{ step_index: 0, type: 'USER_INPUT', content: hS0.startupPrompt }]);
+      const hS1 = await runCollect({ cwd: repo, 'artifact-dir': artShort1, transcript: tS1, 'conversation-id': 'w3-s1' }, ISOLATED_ENV);
+      const s1Md = readFileSync(hS1.handoffPath, 'utf8').replace(`"headSha": "${hS1.contract.workspace.headSha}"`, '"headSha": "--bad-flag"');
+      writeFileSync(hS1.handoffPath, s1Md, 'utf8');
+
+      const sumShort = runSummary({ cwd: repo, handoff: hS1.handoffPath }, ISOLATED_ENV);
+      assert.equal(sumShort.verification.freshPass.length, 0, 'P1-1: short SHA headCommitTsMs must NOT be lost due to 40-char map key or sibling --bad-flag');
+      assert.ok(
+        sumShort.verification.stalePass.some((c) => c.summary === 'Short SHA test' && c.staleReasons.includes('head_commit_newer')),
+        'P1-1: Short SHA test before commit MUST carry internal staleReason head_commit_newer',
+      );
+    } finally {
+      rmSync(artShort0, { recursive: true, force: true });
+      rmSync(artShort1, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(artParent, { recursive: true, force: true });
+    rmSync(artChild, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,5 @@
-// Pure, zero-I/O, one-way leaf module for deterministic v3.2 summary analysis and rendering.
-// Imported only by scripts/handoff.mjs (never imports handoff.mjs or compact-watch.cjs).
+// Pure, zero-I/O, one-way leaf module for deterministic v3.2+ summary analysis and rendering.
+// Imported only by scripts/lib/summary.mjs & scripts/lib/contract.mjs (never imports compact-watch.cjs or CLI modules).
 
 export const MAX_DIRTY_HASH_FILES_LIMIT = 300;
 export const MAX_SUMMARY_COMMITS = 100;
@@ -208,6 +208,7 @@ export function aggregateCrossHopVerification(hopStreams, finalGit, maxCommands 
   const firstFail = new Map();
   const recovered = new Map();
   const latestByCmdKey = new Map();
+  let otherPassedCount = 0;
 
   for (let i = 0; i < streams.length; i += 1) {
     const hs = streams[i];
@@ -219,6 +220,29 @@ export function aggregateCrossHopVerification(hopStreams, finalGit, maxCommands 
     for (const c of cmds) {
       const cmdKey = String(c.cmdKey || c.cmd || '').trim().toLowerCase();
       if (!cmdKey) continue;
+      const category = c.category === 'other' ? 'other' : 'verify';
+      const status = c.status || 'UNKNOWN';
+      if (category === 'other' && status === 'PASS') {
+        otherPassedCount += 1;
+        latestByCmdKey.delete(cmdKey);
+        if (firstFail.has(cmdKey)) {
+          const ff = firstFail.get(cmdKey);
+          const curStep = c.startStep ?? c.step ?? null;
+          const afterFail = hs.hopIndex > ff.hopIndex || (hs.hopIndex === ff.hopIndex && (curStep ?? 0) > (ff.step ?? 0));
+          if (afterFail) {
+            recovered.delete(cmdKey);
+            recovered.set(cmdKey, {
+              failHop: ff.hop,
+              failStep: ff.step,
+              passHop: hs.hop ?? hs.hopIndex,
+              passStep: curStep,
+              label: c.summary || c.cmd || cmdKey,
+              cmd: c.cmd || cmdKey,
+            });
+          }
+        }
+        continue;
+      }
       const entry = {
         hopIndex: hs.hopIndex,
         hop: hs.hop ?? hs.hopIndex,
@@ -227,7 +251,7 @@ export function aggregateCrossHopVerification(hopStreams, finalGit, maxCommands 
         summary: c.summary || c.cmd || cmdKey,
         cmd: c.cmd || cmdKey,
         cmdKey,
-        status: c.status || 'UNKNOWN',
+        status,
         exitCode: c.exitCode ?? null,
         tail: c.tail || '',
         internalStale: Boolean(c.stale),
@@ -349,6 +373,7 @@ export function aggregateCrossHopVerification(hopStreams, finalGit, maxCommands 
     stalePass,
     failedOrIncomplete,
     recoveredFailures: [...recovered.values()].slice(-10),
+    otherPassedCount,
     totalUniqueCommands: totalUnique,
     omittedCommandCount: Math.max(0, totalUnique - keptTotal),
   };
@@ -429,6 +454,14 @@ export function buildEvidenceBoundaries(summary) {
   }
   if (git.otherBranchCommits?.length > 0 && git.attributionMode === 'split_by_chain_evidence') {
     const msg = `共享分支告警：区间内包含 ${git.otherBranchCommits.length} 笔未出现在本链日志/总账的同分支提交（并行窗口或手工提交），切勿将外部提交误归本任务`;
+    unverified.push(msg);
+    warnings.push(msg);
+  }
+  const delSub = chain.delegations?.subagents || 0;
+  const delSwarm = chain.delegations?.swarmCalls || 0;
+  if ((delSub > 0 || delSwarm > 0) && (git.otherBranchCommits?.length > 0 || ver.freshPass?.length === 0)) {
+    const parts = [delSub > 0 && `子代理 ×${delSub}`, delSwarm > 0 && `Swarm ×${delSwarm}`].filter(Boolean);
+    const msg = `多代理协作提示：本链曾派发 ${parts.join('、')}；其独立执行的提交、分支合并或验证命令不在主窗口日志中，请结合实际情况核对未归属提交与验证覆盖`;
     unverified.push(msg);
     warnings.push(msg);
   }
