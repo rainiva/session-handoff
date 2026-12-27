@@ -1,10 +1,10 @@
 ---
 name: session-handoff
 description: >-
-  当长会话上下文压缩过多、用户回复「交接」或要求「写交接文档并在新窗口继续」「检查压缩轮次」「静音交接」「清理旧的交接窗口」时执行确定性证据驱动交接与旧窗归档：通过脚本直采真实 Git、日志实跑验证命令与自动过期标记、一手 CHECKPOINT 坐标、置顶排雷与未完成总账，新窗口单步增量接班（resume），并可在用户确认后防降级一键建窗与两步确认归档旧窗（cleanup）。
+  当长会话上下文压缩过多、用户回复「交接」或要求「写交接文档并在新窗口继续」「检查压缩轮次」「静音交接」「汇总成果」「收口」「清理旧的交接窗口」时执行确定性证据驱动交接、零幻觉全链路汇总、验收收口与旧窗归档：通过脚本直采真实 Git、日志实跑验证命令与自动过期标记、一手 CHECKPOINT 坐标、置顶排雷与未完成总账，新窗口单步增量接班（resume），末波次只读汇总（summary）与确认后释放置顶（finish），并可在用户确认后防降级一键建窗与两步确认归档旧窗（cleanup）。
 ---
 
-# 长会话确定性证据交接（Session Handoff v3.1）
+# 长会话确定性证据交接（Session Handoff v3.2）
 
 > 统一脚本入口：`$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs`
 > 配套双钩子：`PostInvocation`（压缩即时回注总账与置顶排雷 + 回合结束可选 0-token 交接提示条）+ `Stop`（基于 `fullyIdle` / `continuationActive` 自动拦死尾步假收官，零重复解析、零盲跑，自动跳过子代理）。
@@ -12,11 +12,11 @@ description: >-
 
 ## 硬纪律
 
-1. **绝不凭记忆手抄客观基线与实跑结果**：分支、HEAD、近期提交、未提交清单、实跑构建/测试命令及退出码、`[STALE]` 过期标记、一手 `CHECKPOINT` 行号坐标与原始用户输入一律由 `handoff.mjs collect` 确定性直采。
+1. **绝不凭记忆手抄客观基线与实跑结果**：分支、HEAD、近期提交、未提交清单、实跑构建/测试命令及退出码、`[STALE]` 过期标记、一手 `CHECKPOINT` 行号坐标与原始用户输入一律由 `handoff.mjs collect` / `summary` 确定性直采。
 2. **重度失忆禁凭模糊记忆硬凑**：若本次交接 `compactions >= 2` 且 `plan-ledger.md` 未建或无置顶排雷，**严禁旧窗口凭糊涂记忆编造排雷**——必须按第 1 节给出的一手 `CHECKPOINT` 行号坐标读取源 `transcript_full.jsonl` 原文，或派 1 次干净上下文只读子代理（`research`）读 `CHECKPOINT #1..#N` 与交接骨架提炼关键拍板/暗坑后再填入第 2 节。
 3. **绝不污染 Git 工作区**：严禁写入未被 `.gitignore` 忽略的路径；每次交接使用秒级时间戳 + 会话短 ID 独立命名，绝不写全局 `latest.md`。
-4. **精炼去水预算**：模型仅填写极薄第 2 节（**≤ 15 行**），外部大审查报告/设计稿一律放路径链接，严禁整段抄录。
-5. **先确认再开新窗，收口活体后台**：未经用户明确点头严禁调用 `handoff.mjs launch`；交接前检查 `manage_task` / `manage_subagents`，如有运行中的本地服务/后台任务/浏览器子代理，明确询问用户先停掉还是原地保留。
+4. **精炼去水预算**：交接时模型仅填写极薄第 2 节（**≤ 15 行**），外部大审查报告/设计稿一律放路径链接，严禁整段抄录。
+5. **先确认再执行写操作，收口活体后台**：未经用户明确点头严禁调用 `launch`、`finish --apply` 或 `cleanup --apply`；交接前检查 `manage_task` / `manage_subagents`，如有运行中的本地服务/后台任务/浏览器子代理，明确询问用户先停掉还是原地保留。
 
 ## 场景路由
 
@@ -72,3 +72,29 @@ node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" launch "
    ```powershell
    node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" cleanup --apply
    ```
+
+### 场景 D：末波次零幻觉成果汇总（用户说「汇总成果」「总结全部波次」「生成最终总结」）
+> **红线**：必须在**主会话直接执行**；只读不改侧边栏；严禁脱离脚本直采凭记忆编造早期波次成果或软化 `STALE` / `INCOMPLETE` / 共享分支外部提交告警。
+
+1. **执行只读全链路直采**（若用户指定起点 commit/分支，附加 `--since <rev>`；如需落盘报告，加 `--out <git-ignored-path>`）：
+   ```powershell
+   node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" summary
+   ```
+2. **强制两段式汇报（防“最后一公里”幻觉复发）**：
+   - **顶部（AI 提炼，≤ 12 行）**：用人话提炼目标达成情况、架构/核心变更与关键排雷，**严禁改动下方任何数字、提交归属、或把 `STALE` / `INCOMPLETE` / `[~]` 退场项改写成“全部通过/已完成”**；
+   - **底部（原样引用机检证据块）**：如实呈现 `summary` 输出的提交归属统计（若含 `otherBranchCommits` 必须高亮区分）、总账核销状态（含 `phantomCommitRefs` 若非空）、末态有效/过期（标明仅文档或代码改动）/失败验证清单，以及固定的 **3 条证据边界（已实跑证明 / 历史或受限范围 / 未验证或未闭环边界）**。
+3. **末波次验收引导**：若 `completionState === "COMPLETE"` 且当前仍处于置顶交接窗，末尾温和提示用户：**确认验收无误后回复「收口」（释放固定区置顶并改标 `✓#K`）或「收口并清理旧窗」**。
+
+### 场景 E：验收收口释放置顶（用户确认后说「收口」「验收通过，收口并清理旧窗」）
+> **红线**：必须在**主会话直接执行**；未经用户确认严禁 `--apply`；若存在未完成总账条目、未提交脏改动或目标为运行中的外部会话，脚本默认 `exit 2` 硬拦截（须先处理或经用户明确指示才加 `--force`）。
+
+1. **先只读预览收口计划**（同步归档本链旧波次加 `--archive-old`，连本窗一并归档加 `--archive-self`）：
+   ```powershell
+   node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" finish
+   ```
+   若返回 `BLOCKED`（exit 2），如实列出 `blockers` 交用户处理；若预览正常，告知用户即将变更的标题（`▶#K` → `✓#K`）、取消固定、`handoff-done` 标签（保留用户原有 tags）及（如有）待归档的本链旧窗数量。
+2. **经用户确认后执行收口**：
+   ```powershell
+   node "$HOME/.gemini/config/plugins/session-handoff/scripts/handoff.mjs" finish --apply
+   ```
+   （若用户要求连本链旧波次一起清理，加 `--archive-old`；若连当前窗口也归档，加 `--archive-self`。）

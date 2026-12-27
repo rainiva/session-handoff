@@ -1373,3 +1373,47 @@ test('blind-spot defenses: trailing-newline-free delta, malformed/empty tail, UT
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('v3.2 D1 parsePlanLedger: opt-in includeClosedItems preserves [x]/[~] items with continuation lines without breaking default shape', () => {
+  const md = [
+    '# Multi-Wave Ledger',
+    '',
+    '## 关键拍板与排雷',
+    '- 排雷：禁止覆盖用户自定义 tags',
+    '',
+    '## Wave 1 — Foundation',
+    '- [x] Implement core parser (commit 2a787c1)',
+    '  - Continuation detail with extra commit ref (`2e127bc`)',
+    '- [~] Legacy shim removed (approved by user)',
+    '  - Reason: zero callers left',
+    '',
+    '## Wave 2 — Remaining',
+    '- [-] Finish integration',
+    '  - Sub-step pending',
+    '- [ ] Pending item',
+    '- Unmarked item needing triage',
+  ].join('\n');
+
+  // Default behavior (includeClosedItems omitted/false): sections remain lightweight stats only.
+  const def = parsePlanLedger(md);
+  assert.equal(def.doneCount, 1);
+  assert.equal(def.droppedCount, 1);
+  assert.equal(def.openCount, 2);
+  assert.equal(def.unmarkedCount, 1);
+  assert.equal('doneItems' in def.sections[0], false, 'default parsePlanLedger must not bloat section stats');
+
+  // Opt-in includeClosedItems: full text including indented continuation lines for [x], [~], and open items.
+  const full = parsePlanLedger(md, { includeClosedItems: true });
+  assert.equal(full.sections.length, 2);
+  assert.equal(full.sections[0].doneItems.length, 1);
+  assert.match(full.sections[0].doneItems[0], /Implement core parser \(commit 2a787c1\)/);
+  assert.match(full.sections[0].doneItems[0], /Continuation detail with extra commit ref \(`2e127bc`\)/);
+  assert.equal(full.sections[0].droppedItems.length, 1);
+  assert.match(full.sections[0].droppedItems[0], /Legacy shim removed/);
+  assert.match(full.sections[0].droppedItems[0], /Reason: zero callers left/);
+  assert.equal(full.sections[1].openItems.length, 3);
+  assert.equal(full.sections[1].openItems[0].inProgress, true);
+  assert.match(full.sections[1].openItems[0].text, /Sub-step pending/);
+  assert.equal(full.sections[1].openItems[2].unmarked, true);
+});

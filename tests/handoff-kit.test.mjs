@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,11 +16,25 @@ import {
   parseHandoffContract,
   runCleanup,
   runCollect,
+  runFinish,
   runLaunch,
   runMute,
   runResume,
   runStatus,
+  runSummary,
 } from '../scripts/handoff.mjs';
+import {
+  aggregateCrossHopVerification,
+  buildEvidenceBoundaries,
+  buildUserIntentHighlights,
+  extractLedgerCommitRefs,
+  extractPorcelainBothPaths,
+  extractSection2Summary,
+  isDocsOnlyPath,
+  parseNumstatOutput,
+  renderSummaryMarkdown,
+  truncateUtf8Safe,
+} from '../scripts/summary-core.mjs';
 
 const require = createRequire(import.meta.url);
 const compactWatch = require('../scripts/compact-watch.cjs');
@@ -1447,10 +1461,10 @@ test('v3.1 titles & baton-pass safety: dot-containing base titles, empty annotat
     assert.equal(calls.filter((c) => c.url.endsWith('/UpdateConversation')).length, 0);
 
     for (const flagArg of ['--archive-old=false', '--archive-old=']) {
-      const cliLaunchFalseArchive = spawnSync(
+      const cliLaunchFalseArchive = await spawnAsync(
         process.execPath,
         [CLI_PATH, 'launch', col0.handoffPath, '--dry-run', flagArg],
-        { cwd: repo, env: buildSubprocessEnv({ SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'true' }), encoding: 'utf8', timeout: 20000 },
+        { cwd: repo, env: buildSubprocessEnv({ SESSION_HANDOFF_ARCHIVE_OLD_ON_LAUNCH: 'true' }), timeout: 25000 },
       );
       assert.equal(cliLaunchFalseArchive.status, 0, cliLaunchFalseArchive.stderr);
       const cliDryJson = JSON.parse(cliLaunchFalseArchive.stdout);
@@ -1667,5 +1681,994 @@ test('runCleanup safety gates: missing projectId hard-block (M23), dry-run defau
     assert.match(cliNoProj.stderr, /Refusing to run cleanup across all projects/);
   } finally {
     server.close();
+  }
+});
+
+
+test('v3.2 summary-core pure helpers: UTF-8 backtick truncation, binary/spaced numstat, strict docsOnly, commit-ref negative controls & Section 2 extraction', () => {
+  // 1. truncateUtf8Safe: CJK boundary & odd inline backtick stripped cleanly
+  assert.equal(truncateUtf8Safe('hello', 0), '');
+  assert.equal(truncateUtf8Safe('short', 64), 'short');
+  const truncTick = truncateUtf8Safe('保留 `code_identifier_very_long_name` 尾巴', 20);
+  assert.equal((truncTick.match(/`/g) || []).length % 2, 0, 'truncated text must not leave dangling odd backtick');
+  assert.ok(truncTick.endsWith('…'));
+
+  // 2. extractPorcelainBothPaths: standard, quoted space, and rename both-sides
+  assert.deepEqual(extractPorcelainBothPaths(' M src/app.js'), ['src/app.js']);
+  assert.deepEqual(extractPorcelainBothPaths('?? "src/my file.js"'), ['src/my file.js']);
+  assert.deepEqual(extractPorcelainBothPaths('R  src/auth.js -> README.md'), ['src/auth.js', 'README.md']);
+  assert.deepEqual(extractPorcelainBothPaths('   '), []);
+
+  // 3. isDocsOnlyPath: accepts markdown & strict doc basenames; rejects build/config/code
+  for (const okPath of ['README.md', 'docs/guide.markdown', 'LICENSE', 'LICENCE.rst', 'SKILL.md', 'CHANGELOG.md', 'dir/AGENTS.md']) {
+    assert.equal(isDocsOnlyPath(okPath), true, `${okPath} should be docs-only`);
+  }
+  for (const badPath of ['CMakeLists.txt', 'requirements.txt', '.gitignore', 'readme_parser.js', 'src/app.js', 'config.json', 'docs/', '']) {
+    assert.equal(isDocsOnlyPath(badPath), false, `${badPath} must NOT be docs-only`);
+  }
+
+  // 4. parseNumstatOutput: binary '-' without NaN, spaced path, churn sort & cap
+  const ns = parseNumstatOutput(
+    [
+      '-\t-\tassets/logo.png',
+      '5\t2\tsrc/my file.js',
+      '30\t10\tsrc/core.js',
+      '1\t0\tsrc/tiny.js',
+      'malformed-line',
+    ].join('\n'),
+    3,
+  );
+  assert.equal(ns.filesChanged, 4);
+  assert.equal(ns.insertions, 36);
+  assert.equal(ns.deletions, 12);
+  assert.equal(ns.binaryFiles, 1);
+  assert.equal(ns.omittedFilesCount, 1);
+  assert.equal(ns.files[0].path, 'src/core.js');
+  assert.equal(ns.files[1].path, 'src/my file.js');
+  assert.equal(ns.files.every((f) => Number.isFinite(f.insertions) && Number.isFinite(f.deletions)), true);
+
+  // 5. extractLedgerCommitRefs: ASCII/Chinese parens, explicit keyword, a..b range + strict negative controls + defensive null/dedup
+  assert.deepEqual(extractLedgerCommitRefs(null), []);
+  assert.deepEqual(extractLedgerCommitRefs({ sections: [{ name: 'empty' }] }), []);
+  const refs = extractLedgerCommitRefs({
+    sections: [
+      {
+        doneItems: [
+          '- [x] Wave 1 core (a1b2c3d) and duplicate (a1b2c3d) and empty () and Chinese（提交 e4f5a6b）and range `1a2b3c4..5d6e7f8` and explicit commit 1234567',
+          '- [x] Negative controls: date (20261227), word (defaced), color (`#1a2b3c4d`), hex (`0x1a2b3c4d`), uuid (`11112222-3333-4444-5555-666677778888`), sha256 (`' + 'a1b2c3d4'.repeat(8) + '`), path (`/a1b2c3d/foo`), file (`1a2b3c4.js`)',
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(
+    refs.map((r) => r.sha).sort(),
+    ['1234567', '1a2b3c4', '5d6e7f8', 'a1b2c3d', 'e4f5a6b'],
+  );
+
+  // 6. extractSection2Summary: missing Section 2, TODO-only Section 2, short Section 2, and long truncated Section 2
+  assert.equal(extractSection2Summary('<!-- HANDOFF_CONTRACT_START\n{"secret":1}\nHANDOFF_CONTRACT_END -->\n# No Sec 2'), '');
+  assert.equal(extractSection2Summary('## 2. Empty\n- **目标**：<!-- TODO -->\n<!-- TODO -->\n'), '');
+  assert.equal(extractSection2Summary('---\n## 2. Short\n- **排雷**：保持干净\n'), '- **排雷**：保持干净');
+  const sec2 = extractSection2Summary([
+    '## 1. Machine',
+    'data',
+    '---',
+    '',
+    '## 2. 收尾补充',
+    '- **下一步**：<!-- TODO -->',
+    '- **排雷**：修通了真实 EGL 释放序 ' + 'A'.repeat(120),
+    '- **待用户确认项**：无',
+  ].join('\n'), 80);
+  assert.match(sec2, /修通了真实 EGL/);
+  assert.doesNotMatch(sec2, /TODO|Machine/);
+
+  // 7. buildUserIntentHighlights: non-array, empty/ellipsis, deduplication & byte budget
+  assert.deepEqual(buildUserIntentHighlights(null), { items: [], truncated: false });
+  const intents = buildUserIntentHighlights([
+    { hopIndex: 0, userRequests: [{ tag: 'root @ hop 0', excerpt: 'skip root' }, { step: null, excerpt: '' }, { step: 1, excerpt: 'Add feature A' }, { tag: '...', excerpt: '...（省略）' }, { excerpt: '...（折叠）' }] },
+    { hopIndex: 1, userRequests: [{ step: 1, excerpt: 'Add feature A' }, { step: 2, excerpt: 'Add feature B ' + 'X'.repeat(200) }] },
+  ], 90);
+  assert.equal(intents.items.length, 1);
+  assert.equal(intents.truncated, true);
+
+  // 8. Additional pure branch coverage: parseNumstatOutput tie-break/empty, truncateUtf8Safe null/no-tick, extractPorcelainBothPaths quotes
+  assert.equal(truncateUtf8Safe(null, 10), '');
+  assert.equal(truncateUtf8Safe('abcdef', 4), 'a…');
+  assert.deepEqual(extractPorcelainBothPaths('R  "a \\"q\\".js" -> "b.js"'), ['a "q".js', 'b.js']);
+  const tieNs = parseNumstatOutput('2\t2\tb.js\n2\t2\ta.js\n-\t-\tz.bin\n-\t-\ta.bin\n\n0\t0\t\n');
+  assert.deepEqual(tieNs.files.map((f) => f.path), ['a.js', 'b.js', 'a.bin', 'z.bin']);
+
+  // 9. aggregateCrossHopVerification: FAIL->PASS recovery, FAIL->PASS->FAIL revocation, current-hop STALE, sameDirty match, laterHopHasWrites, laterHopTranscriptMissing & maxCommands priority clipping
+  const agg = aggregateCrossHopVerification(
+    [
+      {
+        hopIndex: 0,
+        isCurrent: false,
+        headSha: 'aaa1111',
+        statusPorcelain: [' M src/x.js'],
+        dirtyFileHashes: { 'src/x.js': 'sha256:111' },
+        trackedWriteCount: 0,
+        transcriptAvailable: true,
+        changedFilesSinceHop: ['src/x.js'],
+        changedFilesKnown: true,
+        commands: [
+          { startStep: 1, cmd: 'cmd-recover', cmdKey: 'cmd-recover', summary: 'Recover test', status: 'FAIL', exitCode: 1, tail: 'err' },
+          { startStep: 2, cmd: 'cmd-flake', cmdKey: 'cmd-flake', summary: 'Flake test', status: 'FAIL', exitCode: 1, tail: 'err1' },
+          { startStep: 3, cmd: 'cmd-same-dirty', cmdKey: 'cmd-same-dirty', summary: 'Same dirty test', status: 'PASS', exitCode: 0, tail: 'ok' },
+          { startStep: 4, cmd: 'cmd-later-write', cmdKey: 'cmd-later-write', summary: 'Later write test', status: 'PASS', exitCode: 0, tail: 'ok' },
+          { startStep: 5, cmd: '', cmdKey: '', summary: 'Blank skipped', status: 'PASS' },
+        ],
+      },
+      {
+        hopIndex: 1,
+        isCurrent: false,
+        headSha: 'aaa1111',
+        statusPorcelain: [' M src/x.js'],
+        dirtyFileHashes: { 'src/x.js': 'sha256:111' },
+        trackedWriteCount: 1,
+        transcriptAvailable: false,
+        changedFilesSinceHop: ['README.md'],
+        changedFilesKnown: true,
+        commands: [
+          { startStep: 1, cmd: 'cmd-flake', cmdKey: 'cmd-flake', summary: 'Flake test', status: 'PASS', exitCode: 0, tail: 'ok1' },
+        ],
+      },
+      {
+        hopIndex: 2,
+        isCurrent: true,
+        headSha: 'aaa1111',
+        statusPorcelain: [' M src/x.js'],
+        dirtyFileHashes: { 'src/x.js': 'sha256:111' },
+        trackedWriteCount: 0,
+        transcriptAvailable: true,
+        commands: [
+          { startStep: 1, cmd: 'cmd-recover', cmdKey: 'cmd-recover', summary: 'Recover test', status: 'PASS', exitCode: 0, tail: 'fixed' },
+          { startStep: 2, cmd: 'cmd-flake', cmdKey: 'cmd-flake', summary: 'Flake test', status: 'FAIL', exitCode: 2, tail: 'regressed' },
+          { startStep: 3, cmd: 'cmd-cur-stale', cmdKey: 'cmd-cur-stale', summary: 'Current stale', status: 'PASS', exitCode: 0, stale: true, staleReasons: ['edit_after_start'], tail: '' },
+          { startStep: 4, cmd: 'cmd-cur-fresh-1', cmdKey: 'cmd-cur-fresh-1', summary: 'Fresh 1', status: 'PASS', exitCode: 0, tail: 'ok' },
+          { startStep: 5, cmd: 'cmd-cur-fresh-2', cmdKey: 'cmd-cur-fresh-2', summary: 'Fresh 2', status: 'PASS', exitCode: 0, tail: 'ok' },
+        ],
+      },
+    ],
+    { headSha: 'aaa1111', statusPorcelain: [' M src/x.js'], dirtyFileHashes: { 'src/x.js': 'sha256:111' } },
+    4,
+  );
+  assert.equal(agg.failedOrIncomplete.length, 1);
+  assert.equal(agg.failedOrIncomplete[0].cmd, 'cmd-flake');
+  assert.equal(agg.recoveredFailures.length, 1, 'cmd-flake regression MUST revoke earlier recovery; only cmd-recover remains');
+  assert.equal(agg.recoveredFailures[0].cmd, 'cmd-recover');
+  assert.equal(agg.omittedCommandCount > 0, true, 'maxCommands=4 must clip lower-priority stalePass and report omittedCommandCount');
+
+  // Identical dirty state with 0 later writes and available transcript -> earlier hop pass stays freshPass!
+  const aggSameDirty = aggregateCrossHopVerification(
+    [
+      {
+        hopIndex: 0, isCurrent: false, headSha: 'aaa1111',
+        statusPorcelain: [' M src/x.js'], dirtyFileHashes: { 'src/x.js': 'sha256:111' },
+        trackedWriteCount: 0, transcriptAvailable: true,
+        commands: [{ startStep: 1, cmd: 'cmd-ok', cmdKey: 'cmd-ok', summary: 'Dirty match', status: 'PASS', exitCode: 0 }],
+      },
+      {
+        hopIndex: 1, isCurrent: true, headSha: 'aaa1111',
+        statusPorcelain: [' M src/x.js'], dirtyFileHashes: { 'src/x.js': 'sha256:111' },
+        trackedWriteCount: 0, transcriptAvailable: true, commands: [],
+      },
+    ],
+    { headSha: 'aaa1111', statusPorcelain: [' M src/x.js'], dirtyFileHashes: { 'src/x.js': 'sha256:111' } },
+  );
+  assert.equal(aggSameDirty.freshPass.length, 1);
+
+  // 10. buildEvidenceBoundaries + renderSummaryMarkdown rich edge rendering (earliest_readable_handoff_head, >4 freshPass, >50 chainAuthoredFiles, binary/omitted files, dropped/open/pinned ledger, omitted commands, recoveredFailures)
+  const richSummary = {
+    generatedAt: '2026-12-27T02:00:00Z',
+    warnings: ['extra warning'],
+    chain: {
+      hopCount: 2, currentHop: 1, rootTitle: 'Rich', rootConversationId: 'root-1',
+      chainGaps: ['gap-1'],
+      userIntentHighlights: [{ hop: 0, step: null, excerpt: 'Goal X' }],
+      hops: [{ hop: 0, slug: 's0', section2Summary: '- Done sec2' }, { hop: 1, slug: null, section2Summary: '' }],
+    },
+    git: {
+      cwd: '/repo', isGitRepo: true, branch: null, headSha: '1111111111', headShort: '1111111',
+      baseSha: '0000000000', baseIsEmptyTree: false, baseSource: 'earliest_readable_handoff_head',
+      totalCommitCount: 105,
+      commits: [{ sha: '1111', shortSha: '1111', subject: 'c1' }, { sha: '2222', shortSha: '2222', subject: 'c2' }],
+      attributionMode: 'split_by_chain_evidence',
+      chainAuthoredCommits: [{ sha: '1111', shortSha: '1111', subject: 'c1' }],
+      otherBranchCommits: [{ sha: '2222', shortSha: '2222', subject: 'c2' }],
+      chainAuthoredFiles: Array.from({ length: 55 }, (_, i) => `src/f${i}.js`),
+      perHopCommits: [{ hop: 0, slug: 's0', commits: [], boundaryStatus: 'before_since_baseline' }, { hop: 1, slug: null, commits: [{ sha: '1111' }], boundaryStatus: 'ok' }],
+      netDiff: { filesChanged: 52, insertions: 10, deletions: 2, binaryFiles: 1, omittedFilesCount: 2, files: [{ path: 'a.bin', binary: true, insertions: 0, deletions: 0 }] },
+      uncommitted: { count: 1, statusPorcelain: [' M a.js'], diffStat: '' },
+    },
+    ledger: {
+      exists: true, completionState: 'INCOMPLETE', summaryLine: 'sum', totalCount: 3, doneCount: 1, droppedCount: 1, openCount: 1, unmarkedCount: 0, unparsedFallback: true,
+      pinnedNotesText: '- Pinned rule',
+      waves: [{ name: 'W1', doneCount: 1, droppedCount: 1, openCount: 1, unmarkedCount: 0, doneItems: ['- [x] a'], droppedItems: ['- [~] b'], openItems: [{ text: '- [ ] c' }] }],
+      phantomCommitRefs: [{ sha: 'bad1234', reason: 'not_found' }],
+    },
+    verification: {
+      freshPass: Array.from({ length: 5 }, (_, i) => ({ hop: 1, step: i, summary: `T${i}`, cmd: `t${i}`, exitCode: 0, tail: 'ok' })),
+      stalePass: [
+        { hop: 0, step: 1, summary: 'S1', cmd: 's1', staleReasons: ['head_advanced_since_hop'], changedFilesSinceHop: ['README.md'], docsOnlyChange: true },
+        { hop: 0, step: 2, summary: 'S2', cmd: 's2', staleReasons: ['edit_after_start'], changedFilesSinceHop: ['a.js'], docsOnlyChange: false },
+      ],
+      failedOrIncomplete: [{ hop: 1, step: 9, summary: 'F1', cmd: 'f1', status: 'RUNNING', exitCode: null, tail: '' }],
+      recoveredFailures: [{ failHop: 0, failStep: 1, passHop: 1, passStep: 2, label: 'Fixed test' }],
+      omittedCommandCount: 3,
+    },
+  };
+  richSummary.evidenceBoundaries = buildEvidenceBoundaries(richSummary);
+  const richMd = renderSummaryMarkdown(richSummary);
+  assert.match(richMd, /含 1 个二进制文件/);
+  assert.match(richMd, /其余 5 个文件已省略/);
+  assert.match(richMd, /置顶关键拍板与排雷/);
+  assert.match(richMd, /已省略 3 条更早命令记录/);
+  assert.match(richMd, /跨跳踩坑→修通记录/);
+  assert.ok(richSummary.evidenceBoundaries.historicalOrStale.some((x) => x.includes('最早可读交接跳')));
+
+  // Minimal empty boundaries fallback
+  const emptyEb = buildEvidenceBoundaries({
+    git: { isGitRepo: true, headSha: 'abc1234', headShort: 'abc1234', branch: 'main', baseSource: 'none', uncommitted: { count: 0 } },
+    ledger: { exists: false },
+    verification: { freshPass: [], stalePass: [], failedOrIncomplete: [] },
+    chain: { chainGaps: [] },
+  });
+  assert.ok(emptyEb.provenAtFinalState[0].includes('当前 Git HEAD'));
+  assert.equal(emptyEb.historicalOrStale[0], '无过期或受限的历史范围项');
+});
+
+test('v3.2 summary chain & git ranges: 10-hop walk (M29), diverged --since (M30), root-commit empty tree (M31), history_rewritten (M37), broken chain (M38) & shared-branch U1 split', async () => {
+  // 1. 10-hop chain (Hop 0..Hop 9) exceeds MAX_LINEAGE_HOPS=8 -> walkHandoffChain must recover all 10 hops (M29)
+  //    PLUS shared-branch U1 split, 2-hop no-lineage Hop 0 fallback (P0-2), and diverged --since (M30)
+  const repo = createSampleRepo();
+  const baseSha0 = git(repo, ['rev-parse', 'HEAD']);
+  const tempDirs = [repo];
+  try {
+    // Create a real diverged side branch commit (exists in object store, NOT ancestor of main HEAD -> kills M30 without rev-parse false-kill!)
+    git(repo, ['checkout', '-b', 'diverged-side']);
+    writeFileSync(join(repo, 'src', 'side.js'), 'export const side = 1;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'side branch commit']);
+    const divergedSha = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['checkout', 'main']);
+
+    // Build a 10-hop chain (h0..h8 on disk + Hop 9 live), inserting a chain commit at Hop 0, an external unlogged commit on main, and a chain commit at Hop 9.
+    const hopPaths = [];
+    let prevPrompt = '<USER_REQUEST>\nLaunch 10-hop migration\n</USER_REQUEST>';
+    let hop0CommitSha = null;
+    let externalCommitSha = null;
+
+    for (let h = 0; h < 9; h += 1) {
+      const art = makeTempDir(`handoff-h${h}-`);
+      tempDirs.push(art);
+      const entries = [{ step_index: 0, type: 'USER_INPUT', created_at: `2026-12-27T01:0${h}:00Z`, content: prevPrompt }];
+      if (h === 0) {
+        writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 2;\n', 'utf8');
+        git(repo, ['add', 'src/app.js']);
+        const commitOut = git(repo, ['commit', '-m', 'hop0 chain commit']);
+        hop0CommitSha = git(repo, ['rev-parse', 'HEAD']);
+        entries.push({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          created_at: '2026-12-27T01:00:10Z',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('git -C . commit -m "hop0 chain commit"'), toolSummary: 'Commit hop0' } }],
+        });
+        entries.push({ step_index: 3, type: 'GENERIC', status: 'DONE', created_at: '2026-12-27T01:00:11Z', exit_code: 0, content: commitOut });
+      } else {
+        entries.push({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', created_at: `2026-12-27T01:0${h}:05Z`, content: `hop ${h} ok` });
+      }
+      if (h === 3) {
+        // Unlogged external/parallel window commit on main touching src/other.js!
+        writeFileSync(join(repo, 'src', 'other.js'), 'export const other = 99;\n', 'utf8');
+        git(repo, ['add', 'src/other.js']);
+        git(repo, ['commit', '-m', 'parallel window commit on main']);
+        externalCommitSha = git(repo, ['rev-parse', 'HEAD']);
+      }
+      const tPath = writeTranscript(art, entries);
+      const col = await runCollect(
+        { cwd: repo, 'artifact-dir': art, transcript: tPath, 'conversation-id': `conv-hop-${h}`, slug: `wave-${h}` },
+        ISOLATED_ENV,
+      );
+      // Fill Section 2 on hop 0 so U2 extraction is verified
+      if (h === 0) {
+        const md = readFileSync(col.handoffPath, 'utf8').replace('<!-- TODO -->', '完成了核心架构迁移');
+        writeFileSync(col.handoffPath, md, 'utf8');
+      }
+      hopPaths.push(col.handoffPath);
+      prevPrompt = col.startupPrompt;
+    }
+
+    // Hop 9 (live final wave): makes 1 more chain commit via chained `npm test && git commit` (tests P1-1!)
+    const art9 = makeTempDir('handoff-h9-');
+    tempDirs.push(art9);
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 3;\n', 'utf8');
+    git(repo, ['add', 'src/app.js']);
+    const hop9CommitOut = git(repo, ['commit', '-m', 'hop9 final commit']);
+    const hop9CommitSha = git(repo, ['rev-parse', 'HEAD']);
+    const t9 = writeTranscript(art9, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-27T02:00:00Z', content: prevPrompt },
+      { step_index: 1, type: 'USER_INPUT', created_at: '2026-12-27T02:00:05Z', content: '<USER_REQUEST>\nAlso tighten edge cases\n</USER_REQUEST>' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: '2026-12-27T02:00:10Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node -e "process.exit(0)" && git commit -m "hop9 final commit"'), toolSummary: 'Test and commit hop9' } }],
+      },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', created_at: '2026-12-27T02:00:11Z', exit_code: 0, content: hop9CommitOut },
+    ]);
+
+    const sum10 = runSummary({ cwd: repo, 'artifact-dir': art9, transcript: t9, 'conversation-id': 'conv-hop-9' }, ISOLATED_ENV);
+    assert.equal(sum10.chain.hopCount, 10, 'walkHandoffChain must traverse all 10 hops past MAX_LINEAGE_HOPS=8 (M29)');
+    assert.equal(sum10.chain.chainReachedRoot, true);
+    assert.equal(sum10.chain.hops[0].hop, 0);
+    assert.match(sum10.chain.hops[0].section2Summary, /完成了核心架构迁移/);
+    assert.ok(sum10.chain.userIntentHighlights.some((u) => u.excerpt.includes('Also tighten edge cases')));
+    assert.equal(sum10.git.baseSource, 'hop0_first_transcript_commit_parent');
+    assert.equal(sum10.git.baseSha, baseSha0);
+    assert.equal(sum10.git.totalCommitCount, 3);
+    assert.equal(sum10.git.attributionMode, 'split_by_chain_evidence');
+    assert.deepEqual(sum10.git.chainAuthoredCommits.map((c) => c.sha).sort(), [hop0CommitSha, hop9CommitSha].sort());
+    assert.deepEqual(sum10.git.otherBranchCommits.map((c) => c.sha), [externalCommitSha]);
+    assert.deepEqual(sum10.git.chainAuthoredFiles, ['src/app.js'], 'chainAuthoredFiles must exclude parallel commit file src/other.js');
+    assert.ok(sum10.confidenceWarnings.some((w) => w.includes('共享分支告警')));
+    assert.match(sum10.markdown, /同分支外部\/未实录提交/);
+
+    // Diverged --since MUST hard-fail on is-ancestor check (M30!)
+    assert.throws(
+      () => runSummary({ cwd: repo, 'artifact-dir': art9, transcript: t9, since: divergedSha }, ISOLATED_ENV),
+      /not an ancestor of HEAD/,
+    );
+    assert.throws(
+      () => runSummary({ cwd: repo, 'artifact-dir': art9, transcript: t9, since: 'not-a-real-ref' }, ISOLATED_ENV),
+      /not a valid commit/,
+    );
+
+    // Explicit --since LATER than Hop 0 sets Hop 0 boundaryStatus='before_since_baseline' without rewinding
+    const sinceLater = runSummary({ cwd: repo, 'artifact-dir': art9, transcript: t9, since: externalCommitSha }, ISOLATED_ENV);
+    assert.equal(sinceLater.git.baseSource, 'explicit_since');
+    assert.equal(sinceLater.git.totalCommitCount, 1);
+    assert.equal(sinceLater.git.perHopCommits[0].boundaryStatus, 'before_since_baseline');
+  } finally {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v3.2 summary broken chain, root-commit & rewritten history: broken chain (M38), 2-hop P0-2, root-commit empty tree (M31) & history_rewritten (M37)', async () => {
+  const tempDirs = [];
+  try {
+    // 2. Broken chain missing h0.md -> chainReachedRoot=false -> skips Level 2 on h1 and recovers via Level 3 rootHeadSha (M38!)
+    const brokenRepo = createSampleRepo();
+    tempDirs.push(brokenRepo);
+    const bArt0 = makeTempDir('handoff-brk0-');
+    const bArt1 = makeTempDir('handoff-brk1-');
+    const bArt2 = makeTempDir('handoff-brk2-');
+    tempDirs.push(bArt0, bArt1, bArt2);
+    const bt0 = writeTranscript(bArt0, [{ step_index: 0, type: 'USER_INPUT', content: 'start broken chain' }]);
+    const bh0 = await runCollect({ cwd: brokenRepo, 'artifact-dir': bArt0, transcript: bt0, 'conversation-id': 'brk-0', slug: 'b0' }, ISOLATED_ENV);
+    // Hop 1 commits C1 (not logged) then C2 (logged in h1 transcript!)
+    writeFileSync(join(brokenRepo, 'src', 'app.js'), 'export const v = 10;\n', 'utf8');
+    git(brokenRepo, ['add', '.']);
+    git(brokenRepo, ['commit', '-m', 'hop1 first unlogged commit']);
+    writeFileSync(join(brokenRepo, 'src', 'app.js'), 'export const v = 11;\n', 'utf8');
+    git(brokenRepo, ['add', '.']);
+    const bh1Out = git(brokenRepo, ['commit', '-m', 'hop1 second logged commit']);
+    const bt1 = writeTranscript(bArt1, [
+      { step_index: 0, type: 'USER_INPUT', content: bh0.startupPrompt },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('git commit -m "hop1 second logged commit"'), toolSummary: 'Commit b1' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: bh1Out },
+    ]);
+    const bh1 = await runCollect({ cwd: brokenRepo, 'artifact-dir': bArt1, transcript: bt1, 'conversation-id': 'brk-1', slug: 'b1' }, ISOLATED_ENV);
+    // Hop 2 commits C3
+    writeFileSync(join(brokenRepo, 'src', 'app.js'), 'export const v = 12;\n', 'utf8');
+    git(brokenRepo, ['add', '.']);
+    git(brokenRepo, ['commit', '-m', 'hop2 commit']);
+    const bt2 = writeTranscript(bArt2, [{ step_index: 0, type: 'USER_INPUT', content: bh1.startupPrompt }]);
+    // Delete h0.md BEFORE summary!
+    rmSync(bh0.handoffPath, { force: true });
+    const brkSum = runSummary({ cwd: brokenRepo, 'artifact-dir': bArt2, transcript: bt2, 'conversation-id': 'brk-2' }, ISOLATED_ENV);
+    assert.equal(brkSum.chain.chainReachedRoot, false);
+    assert.ok(brkSum.chain.chainGaps.some((g) => g.includes('Missing ancestor handoff file')));
+    assert.equal(brkSum.git.baseSource, 'root_handoff_head', 'broken chain must skip Level 2 on h1 and use Level 3 rootHeadSha (M38)');
+    assert.equal(brkSum.git.totalCommitCount, 3, 'must preserve hop1 first unlogged commit via rootHeadSha (M38)');
+
+    // 3. 2-hop chain (h0 without lineage -> Hop 1 without collect) resolves via h0.workspace.headSha (P0-2)
+    const twoArt0 = makeTempDir('handoff-2h0-');
+    const twoArt1 = makeTempDir('handoff-2h1-');
+    tempDirs.push(twoArt0, twoArt1);
+    const twoT0 = writeTranscript(twoArt0, [{ step_index: 0, type: 'USER_INPUT', content: '2-hop start' }]);
+    const twoH0 = await runCollect({ cwd: brokenRepo, 'artifact-dir': twoArt0, transcript: twoT0, 'conversation-id': 'two-0' }, ISOLATED_ENV);
+    writeFileSync(join(brokenRepo, 'src', 'app.js'), 'export const v = 13;\n', 'utf8');
+    git(brokenRepo, ['add', '.']);
+    git(brokenRepo, ['commit', '-m', 'hop1 after 2-hop h0']);
+    const twoT1 = writeTranscript(twoArt1, [{ step_index: 0, type: 'USER_INPUT', content: twoH0.startupPrompt }]);
+    const twoSum = runSummary({ cwd: brokenRepo, 'artifact-dir': twoArt1, transcript: twoT1, 'conversation-id': 'two-1' }, ISOLATED_ENV);
+    assert.equal(twoSum.git.baseSource, 'root_handoff_head');
+    assert.equal(twoSum.git.totalCommitCount, 1);
+
+    // 4. Root-commit repository (Hop 0's first logged commit IS the repo's initial root commit -> empty-tree fallback M31!)
+    const rootRepo = makeTempDir('handoff-rootrepo-');
+    const rootArt = makeTempDir('handoff-rootart-');
+    tempDirs.push(rootRepo, rootArt);
+    git(rootRepo, ['init', '-b', 'main']);
+    git(rootRepo, ['config', 'user.email', 'test@example.com']);
+    git(rootRepo, ['config', 'user.name', 'Test User']);
+    writeFileSync(join(rootRepo, 'hello.js'), 'export const hi = 1;\nexport const two = 2;\n', 'utf8');
+    git(rootRepo, ['add', '.']);
+    const rootCommitOut = git(rootRepo, ['commit', '-m', 'initial root commit']);
+    const rootSha = git(rootRepo, ['rev-parse', 'HEAD']);
+    const rootT = writeTranscript(rootArt, [
+      { step_index: 0, type: 'USER_INPUT', content: 'bootstrap brand new repo' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('git commit -m "initial root commit"'), toolSummary: 'Root commit' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: rootCommitOut },
+    ]);
+    const rootSum = runSummary({ cwd: rootRepo, 'artifact-dir': rootArt, transcript: rootT, 'conversation-id': 'root-conv' }, ISOLATED_ENV);
+    assert.equal(rootSum.git.baseIsEmptyTree, true, 'root-commit repo must engage empty-tree diff fallback (M31)');
+    assert.equal(rootSum.git.baseSource, 'current_session_first_commit_parent');
+    assert.equal(rootSum.git.totalCommitCount, 1);
+    assert.equal(rootSum.git.commits[0].sha, rootSha);
+    assert.equal(rootSum.git.netDiff.files[0].path, 'hello.js');
+    assert.equal(rootSum.git.netDiff.files[0].insertions, 2);
+
+    // 5. History rewritten: real non-ancestor/amended commit still in object store -> baseSource='history_rewritten' (M37!)
+    //    AND single-session rewritten transcript commit -> transcript_commits_unreachable warning!
+    const rwRepo = createSampleRepo();
+    const rwArt0 = makeTempDir('handoff-rw0-');
+    const rwArt1 = makeTempDir('handoff-rw1-');
+    tempDirs.push(rwRepo, rwArt0, rwArt1);
+    writeFileSync(join(rwRepo, 'src', 'app.js'), 'export const rw = 1;\n', 'utf8');
+    git(rwRepo, ['add', '.']);
+    const rwOldOut = git(rwRepo, ['commit', '-m', 'soon to be amended']);
+    const rwT0 = writeTranscript(rwArt0, [{ step_index: 0, type: 'USER_INPUT', content: 'rw test' }]);
+    const rwH0 = await runCollect({ cwd: rwRepo, 'artifact-dir': rwArt0, transcript: rwT0, 'conversation-id': 'rw-0' }, ISOLATED_ENV);
+    // Amend commit so old SHA still exists in git object store (`exists === true`) but is NO LONGER an ancestor of HEAD (`isAncestor === false`)!
+    writeFileSync(join(rwRepo, 'src', 'app.js'), 'export const rw = 2;\n', 'utf8');
+    git(rwRepo, ['add', '.']);
+    git(rwRepo, ['commit', '--amend', '-m', 'amended commit']);
+    const rwT1 = writeTranscript(rwArt1, [{ step_index: 0, type: 'USER_INPUT', content: rwH0.startupPrompt }]);
+    const rwSum = runSummary({ cwd: rwRepo, 'artifact-dir': rwArt1, transcript: rwT1, 'conversation-id': 'rw-1' }, ISOLATED_ENV);
+    assert.equal(rwSum.git.baseSource, 'history_rewritten', 'non-ancestor rootHeadSha still in object store must trigger history_rewritten (M37)');
+    assert.equal(rwSum.git.totalCommitCount, 0);
+    assert.ok(rwSum.confidenceWarnings.some((w) => w.includes('历史改写')));
+
+    const rwSoloArt = makeTempDir('handoff-rwsolo-');
+    tempDirs.push(rwSoloArt);
+    const rwSoloT = writeTranscript(rwSoloArt, [
+      { step_index: 0, type: 'USER_INPUT', content: 'solo amended' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('git commit -m "soon to be amended"'), toolSummary: 'Commit' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: rwOldOut },
+    ]);
+    const rwSoloSum = runSummary({ cwd: rwRepo, 'artifact-dir': rwSoloArt, transcript: rwSoloT, 'conversation-id': 'rw-solo' }, ISOLATED_ENV);
+    assert.equal(rwSoloSum.git.baseSource, 'history_rewritten');
+    assert.ok(rwSoloSum.warnings.some((w) => w.includes('transcript_commits_unreachable')));
+  } finally {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v3.2 summary ledger, verification & output guards: unmarked INCOMPLETE (M33), non-ancestor phantom SHA (M34), cross-hop dirty STALE (M32), Hop0 PASS->Hop1 FAIL (M36), docsOnlyChange & --out guard (M35)', async () => {
+  const repo = createSampleRepo();
+  const validSha = git(repo, ['rev-parse', '--short', 'HEAD']);
+  const tempDirs = [repo];
+  try {
+    // Create a real non-ancestor commit in object store for M34 (passes rev-parse, fails is-ancestor!)
+    git(repo, ['checkout', '-b', 'phantom-branch']);
+    writeFileSync(join(repo, 'src', 'other.js'), 'export const phantom = 1;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'diverged commit']);
+    const divergedShort = git(repo, ['rev-parse', '--short', 'HEAD']);
+    git(repo, ['checkout', 'main']);
+
+    // Build 2-hop chain with:
+    // - Hop 0: cmdA PASS at step 100 (toolSummary "Run tests"), cmdB PASS at step 102 (clean), cmdDirty PASS at step 104,
+    //          plus same-hop toolSummary collision: cmdFailSameHop FAIL at step 10 then 13 PASS commands so >12 cap is tested!
+    const art0 = makeTempDir('handoff-lv0-');
+    const art1 = makeTempDir('handoff-lv1-');
+    tempDirs.push(art0, art1);
+    const tBase = Date.now() + 60_000;
+    const relIso = (sec) => new Date(tBase + sec * 1000).toISOString();
+    const hop0Entries = [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(0), content: 'Verify multi-hop guards' },
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(10),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node --test a-fail.test.mjs'), toolSummary: 'Run tests' } }],
+      },
+      { step_index: 11, type: 'GENERIC', status: 'DONE', created_at: relIso(11), exit_code: 1, content: 'FAIL a-fail' },
+    ];
+    for (let k = 0; k < 13; k += 1) {
+      hop0Entries.push({
+        step_index: 20 + k * 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(20 + k * 2),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify(`node --test pad-${k}.test.mjs`), toolSummary: 'Run tests' } }],
+      });
+      hop0Entries.push({ step_index: 21 + k * 2, type: 'GENERIC', status: 'DONE', created_at: relIso(21 + k * 2), exit_code: 0, content: `ok pad-${k}` });
+    }
+    hop0Entries.push(
+      {
+        step_index: 100,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(100),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node --test shared-cmd.test.mjs'), toolSummary: 'Run unit tests' } }],
+      },
+      { step_index: 101, type: 'GENERIC', status: 'DONE', created_at: relIso(101), exit_code: 0, content: 'shared ok' },
+      {
+        step_index: 102,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(102),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node --test stays-fresh-until-dirty.test.mjs'), toolSummary: 'Clean hop0 check' } }],
+      },
+      { step_index: 103, type: 'GENERIC', status: 'DONE', created_at: relIso(103), exit_code: 0, content: 'clean ok' },
+    );
+
+    const t0 = writeTranscript(art0, hop0Entries);
+    const h0 = await runCollect({ cwd: repo, 'artifact-dir': art0, transcript: t0, 'conversation-id': 'lv-0' }, ISOLATED_ENV);
+
+    // Hop 1: same HEAD, but introduces a dirty edit to src/app.js (without editing via edit_file so ONLY dirty workspace changes -> directly kills M32!)
+    //        AND runs SAME `shared-cmd.test.mjs` at step 5 with DIFFERENT toolSummary ('Verify suite') -> FAIL (kills M36!)
+    const t1 = writeTranscript(art1, [
+      { step_index: 0, type: 'USER_INPUT', created_at: relIso(200), content: h0.startupPrompt },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        created_at: relIso(205),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify('node --test shared-cmd.test.mjs'), toolSummary: 'Verify suite' } }],
+      },
+      { step_index: 6, type: 'GENERIC', status: 'DONE', created_at: relIso(206), exit_code: 1, content: 'shared regression FAIL' },
+    ]);
+    // Write ledger with: validSha, divergedShort (real non-ancestor SHA -> M34!), fake dead1234, negative controls, AND 1 unmarked item (kills M33!)
+    const ledgerPath = join(art1, 'scratch', 'plan-ledger.md');
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    writeFileSync(
+      ledgerPath,
+      [
+        '# Ledger',
+        '## Wave 1',
+        `- [x] Base work (commit ${validSha}) and diverged (${divergedShort}) and missing (dead1234)`,
+        '- [x] Safe prose: date (20261227), hex (`0x1a2b3c4d`), color (`#1a2b3c4d`), uuid (`11112222-3333-4444-5555-666677778888`)',
+        '- Unmarked item still pending',
+      ].join('\n'),
+      'utf8',
+    );
+    // Dirty working tree at same HEAD (kills M32!)
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const version = 999;\n', 'utf8');
+
+    const sumDirty = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1, 'conversation-id': 'lv-1' }, ISOLATED_ENV);
+    assert.equal(sumDirty.ledger.completionState, 'INCOMPLETE', 'unmarkedCount > 0 MUST keep completionState=INCOMPLETE (M33)');
+    assert.deepEqual(sumDirty.ledger.verifiedCommitRefs.map((r) => r.sha), [validSha.toLowerCase()]);
+    assert.deepEqual(
+      sumDirty.ledger.phantomCommitRefs.map((r) => ({ sha: r.sha, reason: r.reason })),
+      [
+        { sha: divergedShort.toLowerCase(), reason: 'not_ancestor_of_head' },
+        { sha: 'dead1234', reason: 'not_found' },
+      ],
+      'real non-ancestor SHA in object store MUST be caught as phantomCommitRefs (M34) with 0 false positives on negative controls',
+    );
+    assert.ok(
+      sumDirty.verification.failedOrIncomplete.some((c) => c.cmd.includes('shared-cmd.test.mjs') && c.status === 'FAIL'),
+      'Hop 1 step 5 FAIL MUST override Hop 0 step 100 PASS with different toolSummary (M36)',
+    );
+    assert.equal(
+      sumDirty.verification.freshPass.some((c) => c.cmd.includes('shared-cmd.test.mjs')),
+      false,
+    );
+    assert.ok(
+      sumDirty.verification.failedOrIncomplete.some((c) => c.cmd.includes('a-fail.test.mjs')),
+      'same-hop toolSummary collision + >12 command FAIL must NOT be dropped (P0-1)',
+    );
+    assert.equal(
+      sumDirty.verification.freshPass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs')),
+      false,
+      'same-HEAD dirty working tree edit MUST demote Hop 0 pass to stalePass (M32)',
+    );
+    assert.ok(
+      sumDirty.verification.stalePass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs') && c.staleReasons.includes('working_tree_changed_since_hop') && c.docsOnlyChange === false),
+    );
+
+    // Now revert src/app.js so tree is clean again -> Hop 0 clean pass becomes genuine freshPass, then commit README.md ONLY -> stalePass with docsOnlyChange=true (NEVER freshPass!)
+    git(repo, ['checkout', '--', 'src/app.js']);
+    const sumClean = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1, 'conversation-id': 'lv-1' }, ISOLATED_ENV);
+    assert.ok(sumClean.verification.freshPass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs')));
+
+    writeFileSync(join(repo, 'README.md'), '# Demo updated\n', 'utf8');
+    git(repo, ['add', 'README.md']);
+    git(repo, ['commit', '-m', 'docs only update']);
+    const sumDocs = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1, 'conversation-id': 'lv-1' }, ISOLATED_ENV);
+    assert.equal(sumDocs.verification.freshPass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs')), false, 'docsOnlyChange MUST NEVER be promoted to freshPass');
+    assert.ok(
+      sumDocs.verification.stalePass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs') && c.docsOnlyChange === true && c.changedFilesSinceHop.includes('README.md')),
+    );
+    assert.match(sumDocs.markdown, /\[STALE: 仅文档变更 \(README\.md\)\]/);
+
+    // Fix ledger to COMPLETE and verify --out unignored repo path guard (M35!) + gitignored --out write + bare boolean flag rejection + CLI E2E
+    writeFileSync(ledgerPath, `# Ledger\n## Wave 1\n- [x] Done (commit ${validSha})\n`, 'utf8');
+    assert.throws(
+      () => runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1, out: join(repo, 'src', 'unignored-summary.md') }, ISOLATED_ENV),
+      /Refusing to write handoff to unignored repo path/,
+      'runSummary --out MUST block unignored repo paths via resolveOutputPath (M35)',
+    );
+    assert.throws(() => runSummary({ cwd: repo, since: true }, ISOLATED_ENV), /requires a string value/);
+    assert.throws(() => runSummary({ cwd: repo, format: 'xml' }, ISOLATED_ENV), /Unsupported --format/);
+
+    const ignoredOut = join(repo, 'local', 'handoff', 'summary-out.md');
+    const sumComplete = runSummary({ cwd: repo, 'artifact-dir': art1, transcript: t1, out: ignoredOut }, ISOLATED_ENV);
+    assert.equal(sumComplete.ledger.completionState, 'COMPLETE');
+    assert.equal(sumComplete.gitCleanAfterWrite, true);
+    assert.equal(existsSync(ignoredOut), true);
+
+    // P1-1 regression: bare-terminal `summary --handoff <path>` MUST keep isCurrent=false so post-handoff commits/dirty edits demote tests to stalePass (NEVER freshPass!),
+    // AND same-session `--handoff` deduplicates cleanly to 1 hop, AND pinned-only 0-task ledger outputs explicit 0-task boundary text!
+    const bareStale = runSummary({ cwd: repo, handoff: h0.handoffPath }, ISOLATED_ENV);
+    assert.equal(bareStale.chain.hopCount, 1);
+    assert.equal(
+      bareStale.verification.freshPass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs')),
+      false,
+      'bare-terminal summary --handoff MUST NOT promote post-handoff-stale tests to freshPass (P1-1)',
+    );
+    assert.ok(
+      bareStale.verification.stalePass.some((c) => c.cmd.includes('stays-fresh-until-dirty.test.mjs') && c.docsOnlyChange === true),
+    );
+    const dedupSame = runSummary({ cwd: repo, 'artifact-dir': art0, transcript: t0, 'conversation-id': 'lv-0', handoff: h0.handoffPath }, ISOLATED_ENV);
+    assert.equal(dedupSame.chain.hopCount, 1, 'same-session --handoff must deduplicate instead of double-counting hop');
+
+    const pinnedOnlyArt = makeTempDir('handoff-pinned-only-');
+    tempDirs.push(pinnedOnlyArt);
+    const poLedger = join(pinnedOnlyArt, 'scratch', 'plan-ledger.md');
+    mkdirSync(dirname(poLedger), { recursive: true });
+    writeFileSync(poLedger, '# Ledger\n## 关键拍板与排雷\n- Only pinned rule\n', 'utf8');
+    const poT = writeTranscript(pinnedOnlyArt, [{ step_index: 0, type: 'USER_INPUT', content: 'pinned only' }]);
+    const poSum = runSummary({ cwd: repo, 'artifact-dir': pinnedOnlyArt, transcript: poT }, ISOLATED_ENV);
+    assert.ok(poSum.evidenceBoundaries.unverifiedOrIncomplete.some((u) => u.includes('0 条任务条目')));
+
+    // Subagent warning & non-git directory (commitRefsVerified=false)
+    const nonGit = makeTempDir('handoff-nongit-sum-');
+    const subArt = makeTempDir('handoff-sub-sum-');
+    tempDirs.push(nonGit, subArt);
+    const subT = writeTranscript(subArt, [{ step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'subagent' }]);
+    const nonGitSum = runSummary({ cwd: nonGit, 'artifact-dir': subArt, transcript: subT }, ISOLATED_ENV);
+    assert.equal(nonGitSum.evidenceBoundaries.commitRefsVerified, false);
+    assert.ok(nonGitSum.warnings.some((w) => w.includes('subagent')));
+
+    // CLI subprocess E2E: `--format md`
+    const cliMd = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'summary', '--format', 'md', '--cwd', repo, '--artifact-dir', art1, '--transcript', t1],
+      { env: buildSubprocessEnv(), timeout: 20000 },
+    );
+    assert.equal(cliMd.status, 0, cliMd.stderr);
+    assert.match(cliMd.stdout, /# 全链路成果汇总/);
+  } finally {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v3.2 finish safety gates & cleanup handoff-done: dry-run (M39), ledger gate (M40), dirty gate (M41), tag merge (M42), running/error/ordinary/archive-old guards & cleanup scoreHead (M43)', async () => {
+  const repo = createSampleRepo();
+  const art = makeTempDir('handoff-finish-art-');
+  const tempDirs = [repo, art];
+  const convMap = new Map();
+  const updateRequests = [];
+  let failGetId = null;
+  let failUpdateId = null;
+  let listConvs = [];
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.url.endsWith('/GetConversation')) {
+        if (failGetId && parsed.conversationId === failGetId) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'get_failed' }));
+          return;
+        }
+        const conv = convMap.get(parsed.conversationId);
+        if (!conv) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not_found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(conv));
+        return;
+      }
+      if (req.url.endsWith('/ListConversations')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: listConvs }));
+        return;
+      }
+      if (req.url.endsWith('/UpdateConversation')) {
+        updateRequests.push(parsed);
+        if (failUpdateId && parsed.conversationId === failUpdateId) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'update_failed' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id: parsed.conversationId } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const lsEnv = {
+    ...ISOLATED_ENV,
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'tok',
+    ANTIGRAVITY_CONVERSATION_ID: 'fin-head-0000-0000-0000-000000000000',
+    ANTIGRAVITY_PROJECT_ID: 'proj-fin',
+  };
+
+  try {
+    const tPath = writeTranscript(art, [{ step_index: 0, type: 'USER_INPUT', content: 'finish me' }]);
+    const ledgerPath = join(art, 'scratch', 'plan-ledger.md');
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    const statePath = compactWatch.resolveStatePath({ artifactDirectoryPath: art, conversationId: 'fin-head-0000-0000-0000-000000000000', transcriptPath: tPath });
+
+    const headConv = {
+      id: 'fin-head-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff', 'handoff-root:fin-root-0000-0000-0000-000000000000'] },
+      annotations: { title: '▶#4 final-wave · Big Feature', pinned: true, tags: ['keep-me', 'handoff-done'] },
+      state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-27T04:00:00Z' },
+    };
+    const oldConv = {
+      id: 'fin-old1-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff', 'handoff-root:fin-root-0000-0000-0000-000000000000'] },
+      annotations: { title: '✓#3 prev-wave · Big Feature', pinned: false },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T03:00:00Z' },
+    };
+    const rootConv = {
+      id: 'fin-root-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: [] },
+      annotations: { title: '✓#0 Big Feature', pinned: false },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T01:00:00Z' },
+    };
+    const otherChainConv = {
+      id: 'oth-head-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff', 'handoff-root:oth-root-0000-0000-0000-000000000000'] },
+      annotations: { title: '▶#2 Unrelated Chain', pinned: true },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T02:00:00Z' },
+    };
+    const ordinaryConv = {
+      id: 'ord-solo-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: [] },
+      annotations: { title: 'Regular Solo Chat', pinned: true, tags: ['personal'] },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T02:00:00Z' },
+    };
+    const extRunningConv = {
+      id: 'ext-run0-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff'] },
+      annotations: { title: '▶#2 External Running', pinned: true },
+      state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-27T04:00:00Z' },
+    };
+    for (const c of [headConv, oldConv, rootConv, otherChainConv, ordinaryConv, extRunningConv]) convMap.set(c.id, c);
+    listConvs = [headConv, oldConv, rootConv, otherChainConv, ordinaryConv];
+
+    // 1. Gate #1: Unfinished ledger blocks BOTH dry-run and --apply (M40!)
+    writeFileSync(ledgerPath, '# Ledger\n## Wave 1\n- [ ] Still open\n', 'utf8');
+    updateRequests.length = 0;
+    const blockedLedger = await runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, apply: true }, lsEnv);
+    assert.equal(blockedLedger.ok, false);
+    assert.equal(blockedLedger.status, 'BLOCKED');
+    assert.ok(blockedLedger.blockers.some((b) => b.includes('Plan ledger still has unfinished')));
+    assert.equal(updateRequests.length, 0);
+
+    // 2. Gate #2: Dirty git working tree blocks (M41!)
+    writeFileSync(ledgerPath, '# Ledger\n## Wave 1\n- [x] All done\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const dirty = true;\n', 'utf8');
+    const blockedDirty = await runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, apply: true }, lsEnv);
+    assert.equal(blockedDirty.ok, false);
+    assert.equal(blockedDirty.status, 'BLOCKED');
+    assert.ok(blockedDirty.blockers.some((b) => b.includes('uncommitted change')));
+    assert.equal(updateRequests.length, 0);
+    git(repo, ['checkout', '--', 'src/app.js']);
+
+    // 3. Gate #3: External RUN_STATE_RUNNING blocks, while self RUN_STATE_RUNNING is allowed!
+    const blockedRunning = await runFinish({ cwd: repo, 'conversation-id': extRunningConv.id, apply: true }, lsEnv);
+    assert.equal(blockedRunning.ok, false);
+    assert.equal(blockedRunning.status, 'BLOCKED');
+    assert.ok(blockedRunning.blockers.some((b) => b.includes('RUN_STATE_RUNNING')));
+    assert.equal(updateRequests.length, 0);
+
+    // 4. GetConversation failure MUST throw & make 0 UpdateConversation calls (P0-3!)
+    failGetId = headConv.id;
+    await assert.rejects(() => runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, apply: true }, lsEnv), /GetConversation failed/);
+    failGetId = null;
+    assert.equal(updateRequests.length, 0);
+
+    // 5. Validation errors: missing targetConvId, bare boolean flag, subagent without explicit --conversation-id
+    await assert.rejects(() => runFinish({ cwd: repo }, ISOLATED_ENV), /without target conversationId/);
+    await assert.rejects(() => runFinish({ cwd: repo, 'project-id': true }, lsEnv), /requires a string value/);
+    const subArt = makeTempDir('handoff-finsub-');
+    tempDirs.push(subArt);
+    const subT = writeTranscript(subArt, [{ step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'sub' }]);
+    await assert.rejects(() => runFinish({ cwd: repo, 'artifact-dir': subArt, transcript: subT }, lsEnv), /inside a subagent session/);
+
+    // 6. Dry-run default makes 0 UpdateConversation calls (M39!) and computes Scheme A + merged tags
+    updateRequests.length = 0;
+    const dryRes = await runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, 'archive-old': true }, lsEnv);
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.status, 'DRY_RUN');
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(updateRequests.length, 0, 'runFinish dry-run MUST make 0 UpdateConversation calls (M39)');
+    assert.deepEqual(dryRes.targetAnnotations, { title: '✓#4 final-wave · Big Feature', pinned: false, tags: ['keep-me', 'handoff-done'] });
+    assert.deepEqual(dryRes.oldToArchive.map((x) => x.id).sort(), [oldConv.id, rootConv.id].sort(), '--archive-old must scope strictly to target chain only');
+
+    // 7. --archive-old strict pre-validation (P0-5): projectId mismatch & non-HEAD rejected BEFORE any UpdateConversation even with --force!
+    await assert.rejects(
+      () => runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, 'archive-old': true, 'project-id': 'wrong-proj', apply: true, force: true }, lsEnv),
+      /conflicts with target conversation projectId/,
+    );
+    await assert.rejects(
+      () => runFinish({ cwd: repo, 'conversation-id': oldConv.id, 'archive-old': true, apply: true, force: true }, lsEnv),
+      /not an unambiguous chain head/,
+    );
+    assert.equal(updateRequests.length, 0);
+
+    // 8. Target UpdateConversation failure MUST abort before archiving any old windows (zero baton-drop P0-5!)
+    failUpdateId = headConv.id;
+    await assert.rejects(
+      () => runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, 'archive-old': true, apply: true }, lsEnv),
+      /UpdateConversation failed/,
+    );
+    failUpdateId = null;
+    assert.equal(updateRequests.length, 1, 'must NOT archive old windows after target UpdateConversation fails');
+
+    // 9. Real --apply with --archive-old: merges tags (M42!), clears pendingStopCheckAt, updates target first then archives ONLY target chain's old windows!
+    compactWatch.writeStateAtomic(statePath, { conversationId: headConv.id, transcriptPath: tPath, pendingStopCheckAt: 2 });
+    updateRequests.length = 0;
+    const finRes = await runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, 'archive-old': true, apply: true }, lsEnv);
+    assert.equal(finRes.ok, true);
+    assert.equal(finRes.status, 'FINISHED');
+    assert.equal(updateRequests.length, 3);
+    assert.equal(updateRequests[0].conversationId, headConv.id);
+    assert.deepEqual(updateRequests[0].annotations, { title: '✓#4 final-wave · Big Feature', pinned: false, tags: ['keep-me', 'handoff-done'] }, 'must preserve existing user tags and deduplicate handoff-done (M42)');
+    assert.deepEqual(finRes.archivedOld.sort(), [oldConv.id, rootConv.id].sort());
+    assert.equal(compactWatch.readState(statePath)?.pendingStopCheckAt, null, 'self finish must clear pendingStopCheckAt');
+
+    // 10. Ordinary single window: omits title (never slaps ✓#0 -> P0-4!), merges tags, honors --archive-self, AND P1-3 regression: finishing an external target MUST NOT clear caller's pendingStopCheckAt or overwrite caller state!
+    compactWatch.writeStateAtomic(statePath, { conversationId: headConv.id, transcriptPath: tPath, pendingStopCheckAt: 3 });
+    updateRequests.length = 0;
+    const ordRes = await runFinish({ cwd: repo, 'artifact-dir': art, transcript: tPath, 'conversation-id': ordinaryConv.id, 'archive-self': true, apply: true }, lsEnv);
+    assert.equal(ordRes.ok, true);
+    assert.equal('title' in updateRequests[0].annotations, false, 'ordinary non-handoff window must NOT be renamed to ✓#0');
+    assert.deepEqual(updateRequests[0].annotations, { pinned: false, tags: ['personal', 'handoff-done'], archived: true });
+    assert.equal(compactWatch.readState(statePath)?.pendingStopCheckAt, 3, 'finishing external targetConvId MUST NOT clear caller pendingStopCheckAt (P1-3)');
+    assert.equal(compactWatch.readState(statePath)?.conversationId, headConv.id, 'finishing external targetConvId MUST NOT overwrite caller conversationId in state file (P1-3)');
+
+    // 11. runCleanup scoreHead handoff-done priority (M43!) + Edge C handoff-done exclusion (P0-4!)
+    //     Two members linked by handoff-root: BOTH have noSucc=1, legacy [交接] has NEWER updateTime, finished ✓#2 has handoff-done -> MUST keep ✓#2!
+    const doneHead = {
+      id: 'done-hd2-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff', 'handoff-root:shared-root-done'] },
+      annotations: { title: '✓#2 Shipped Feature', pinned: false, tags: ['handoff-done'] },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T01:00:00Z' },
+    };
+    const unlinkedLegacy = {
+      id: 'leg-old9-0000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: ['handoff', 'handoff-root:shared-root-done'] },
+      annotations: { title: '[交接] Shipped Feature', pinned: false },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T05:00:00Z' },
+    };
+    const doneSoloA = {
+      id: 'sol-done-a000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: [] },
+      annotations: { title: '✓#0 Same Standalone Title', pinned: false, tags: ['handoff-done'] },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T01:00:00Z' },
+    };
+    const doneSoloB = {
+      id: 'sol-done-b000-0000-0000-000000000000',
+      metadata: { projectId: 'proj-fin', tags: [] },
+      annotations: { title: '✓#0 Same Standalone Title', pinned: false, tags: ['handoff-done'] },
+      state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-27T02:00:00Z' },
+    };
+    listConvs = [doneHead, unlinkedLegacy, doneSoloA, doneSoloB];
+    const cleanDone = await runCleanup({ 'project-id': 'proj-fin' }, lsEnv);
+    assert.deepEqual(
+      cleanDone.toArchive.map((x) => x.id),
+      [unlinkedLegacy.id],
+      'cleanup MUST keep handoff-done head over equal-noSucc legacy [交接] (M43) and MUST NOT merge handoff-done singletons via Edge C (P0-4)',
+    );
+
+    // 12. CLI subprocess E2E for `finish`: BLOCKED exits 2; `--archive-self=false` stays unarchived (P0-2!)
+    writeFileSync(ledgerPath, '# Ledger\n## Wave 1\n- [ ] Open item\n', 'utf8');
+    const cliBlocked = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'finish', '--cwd', repo, '--artifact-dir', art, '--transcript', tPath],
+      { env: buildSubprocessEnv({ ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok', ANTIGRAVITY_CONVERSATION_ID: headConv.id }), timeout: 20000 },
+    );
+    assert.equal(cliBlocked.status, 2, 'CLI finish BLOCKED must exit 2');
+    assert.equal(JSON.parse(cliBlocked.stdout).status, 'BLOCKED');
+
+    writeFileSync(ledgerPath, '# Ledger\n## Wave 1\n- [x] Done\n', 'utf8');
+    updateRequests.length = 0;
+    const cliSelfFalse = await spawnAsync(
+      process.execPath,
+      [CLI_PATH, 'finish', '--apply', '--archive-self=false', '--cwd', repo, '--artifact-dir', art, '--transcript', tPath],
+      { env: buildSubprocessEnv({ ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'tok', ANTIGRAVITY_CONVERSATION_ID: headConv.id }), timeout: 20000 },
+    );
+    assert.equal(cliSelfFalse.status, 0, cliSelfFalse.stderr);
+    assert.equal('archived' in updateRequests[0].annotations, false, '--archive-self=false must NOT set archived: true (P0-2)');
+  } finally {
+    server.close();
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v3.2 Windows junction / symlink CLI execution, startupPrompt path preservation & resolveOutputPath anti-pollution guard', async () => {
+  const host = makeTempDir('handoff-junc-host-');
+  const repo = createSampleRepo();
+  const art = makeTempDir('handoff-junc-art-');
+  const pluginLink = join(host, 'plugin-link');
+  const repoLink = join(host, 'repo-link');
+  try {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(PLUGIN_ROOT, pluginLink, linkType);
+    symlinkSync(repo, repoLink, linkType);
+
+    const tPath = writeTranscript(art, [{ step_index: 0, type: 'USER_INPUT', content: 'junction collect test' }]);
+    const juncCli = join(pluginLink, 'scripts', 'handoff.mjs');
+    const colProc = await spawnAsync(
+      process.execPath,
+      [juncCli, 'collect', '--cwd', repo, '--artifact-dir', art, '--transcript', tPath, '--slug', 'junc'],
+      { env: buildSubprocessEnv(), timeout: 20000 },
+    );
+    assert.equal(colProc.status, 0, colProc.stderr);
+    assert.ok(colProc.stdout.trim().length > 0, 'CLI invoked via junction/symlink MUST execute main() (P0-1)');
+    const colJson = JSON.parse(colProc.stdout);
+    assert.ok(
+      colJson.startupPrompt.includes(pluginLink.replace(/\\/g, '/')),
+      'startupPrompt invoked via junction MUST preserve junction CLI path rather than leaking physical target (P1-1)',
+    );
+
+    // Cross-link M16 anti-pollution guard: repo opened via physical path while --out points through junction to unignored repo file!
+    await assert.rejects(
+      () => runCollect({ cwd: repo, 'artifact-dir': art, transcript: tPath, out: join(repoLink, 'src', 'leak.md') }, ISOLATED_ENV),
+      /Refusing to write handoff to unignored repo path/,
+      'resolveOutputPath must normalize both sides with safeRealpath so junction --out cannot bypass M16 (P1-1)',
+    );
+  } finally {
+    rmSync(host, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(art, { recursive: true, force: true });
   }
 });

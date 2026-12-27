@@ -12,6 +12,7 @@ const COPY_ITEMS = ['scripts', 'tests', 'config.json', 'hooks.json', 'plugin.jso
 const COVERAGE_THRESHOLDS = Object.freeze({
   'scripts/compact-watch.cjs': { line: 96, branch: 90, funcs: 98 },
   'scripts/handoff.mjs': { line: 92, branch: 83, funcs: 95 },
+  'scripts/summary-core.mjs': { line: 92, branch: 83, funcs: 95 },
 });
 
 const MUTANTS = Object.freeze([
@@ -263,6 +264,142 @@ const MUTANTS = Object.freeze([
     replacement: '  const m = sum.match(/conversation:\\/\\/([a-f0-9-]{8,})/i);',
     description: 'Revert extractSummaryConversationRef to bare conversation:// regex (pulls casual ordinary refs from Hop-0)',
   },
+  // v3.2 summary, summary-core, finish & handoff-done cleanup guards (M29..M43)
+  {
+    id: 'M29',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary chain & git ranges',
+    target: 'for (let depth = 0; depth < MAX_SUMMARY_HOPS && cursor; depth += 1) {',
+    replacement: 'for (let depth = 0; depth < 8 && cursor; depth += 1) {',
+    description: 'Degrade walkHandoffChain depth cap from MAX_SUMMARY_HOPS (64) to 8 (must be killed by 10-hop chain test)',
+  },
+  {
+    id: 'M30',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary chain & git ranges',
+    target: "if (!runGit(repoRoot, ['merge-base', '--is-ancestor', fullSince, 'HEAD']).ok) {",
+    replacement: 'if (false) {',
+    description: 'Strip --since is-ancestor guard (must be killed by real diverged branch commit, not fake rev-parse error)',
+  },
+  {
+    id: 'M31',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary broken chain',
+    target: 'const parentRes = runGit(repoRoot, [\'rev-parse\', \'--verify\', `${earliest}^1`]);\n      if (!parentRes.ok) {',
+    replacement: 'const parentRes = runGit(repoRoot, [\'rev-parse\', \'--verify\', `${earliest}^1`]);\n      if (false && !parentRes.ok) {',
+    description: 'Disable empty-tree fallback for initial root-commit repositories in runSummary',
+  },
+  {
+    id: 'M32',
+    file: 'scripts/summary-core.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary ledger, verification & output guards',
+    target: "if (!(bothClean || sameDirty)) reasons.push('working_tree_changed_since_hop');",
+    replacement: '/* M32: stripped cross-hop dirty workspace freshness check */',
+    description: 'Strip cross-hop working-tree dirty change freshness check (allows stale same-HEAD pass as freshPass)',
+  },
+  {
+    id: 'M33',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary ledger, verification & output guards',
+    target: 'const isComplete = !lp.unparsedFallback && lp.totalCount > 0 && lp.openCount === 0 && lp.unmarkedCount === 0;',
+    replacement: 'const isComplete = !lp.unparsedFallback && lp.totalCount > 0 && lp.openCount === 0;',
+    description: 'Strip unmarkedCount === 0 from summary completionState COMPLETE check',
+  },
+  {
+    id: 'M34',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary ledger, verification & output guards',
+    target: "isAncestor = runGit(repoRoot, ['merge-base', '--is-ancestor', fullSha, headRef]).ok;",
+    replacement: 'isAncestor = true;',
+    description: 'Strip is-ancestor guard in verifyGitCommitRefs (must be killed by real diverged/non-ancestor SHA in ledger)',
+  },
+  {
+    id: 'M35',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary ledger, verification & output guards',
+    target: 'const outPath = resolveOutputPath(finalGit, ctx, flags);',
+    replacement: 'const outPath = resolve(String(flags.out));',
+    description: 'Bypass resolveOutputPath anti-pollution guard in runSummary --out (zero overlap with M16)',
+  },
+  {
+    id: 'M36',
+    file: 'scripts/summary-core.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary ledger, verification & output guards',
+    target: 'latestByCmdKey.delete(cmdKey);\n      latestByCmdKey.set(cmdKey, entry);',
+    replacement: 'if (!latestByCmdKey.has(cmdKey)) latestByCmdKey.set(cmdKey, entry);',
+    description: 'Break cross-hop latest-wins ordering so earlier Hop 0 PASS masks later Hop 1 FAIL',
+  },
+  {
+    id: 'M37',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary broken chain',
+    target: 'if (info?.exists && info?.isAncestor) {\n          baseSha = info.fullSha;',
+    replacement: 'if (info?.exists) {\n          baseSha = info.fullSha;',
+    description: 'Strip Level 3/4 history_rewritten ancestor guard on rootHeadSha',
+  },
+  {
+    id: 'M38',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 summary broken chain',
+    target: 'if (chainWalk.chainReachedRoot && hop0VerifiedCommits.length > 0) {',
+    replacement: 'if (hop0VerifiedCommits.length > 0) {',
+    description: 'Strip chainReachedRoot guard on Level 2 transcript commit anchor (drops earlier hop commits on broken chain)',
+  },
+  {
+    id: 'M39',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 finish safety gates & cleanup handoff-done',
+    target: "if (!apply) {\n    return {\n      ok: true,\n      status: 'DRY_RUN',",
+    replacement: "if (false && !apply) {\n    return {\n      ok: true,\n      status: 'DRY_RUN',",
+    description: 'Bypass runFinish default dry-run guard so preview executes UpdateConversation',
+  },
+  {
+    id: 'M40',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 finish safety gates & cleanup handoff-done',
+    target: 'if (ledgerInfo.exists && ledgerInfo.parsed && (ledgerInfo.parsed.openCount > 0 || ledgerInfo.parsed.unmarkedCount > 0 || ledgerInfo.parsed.unparsedFallback)) {',
+    replacement: 'if (false) {',
+    description: 'Strip runFinish Gate #1 unfinished plan-ledger blocker',
+  },
+  {
+    id: 'M41',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 finish safety gates & cleanup handoff-done',
+    target: 'if (git.isGitRepo && (git.gitErrors.length > 0 || git.statusPorcelain.length > 0)) {',
+    replacement: 'if (false) {',
+    description: 'Strip runFinish Gate #2 dirty git working tree / gitErrors blocker',
+  },
+  {
+    id: 'M42',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 finish safety gates & cleanup handoff-done',
+    target: "const nextTags = [...new Set([...existingAnnTags, 'handoff-done'])];",
+    replacement: "const nextTags = ['handoff-done'];",
+    description: 'Overwrite annotations.tags instead of merging existing user tags in runFinish',
+  },
+  {
+    id: 'M43',
+    file: 'scripts/handoff.mjs',
+    testFile: 'tests/handoff-kit.test.mjs',
+    testPattern: 'v3.2 finish safety gates & cleanup handoff-done',
+    target: "const activeScore = p.kind === 'active' ? 3 : isDone ? 2 : p.kind === 'handed_off' ? 0 : 1;",
+    replacement: "const activeScore = p.kind === 'active' ? 3 : p.kind === 'handed_off' ? 0 : 1;",
+    description: 'Strip handoff-done head priority over unlinked legacy [交接] in discoverHandoffChains scoreHead',
+  },
 ]);
 
 function cleanEnv({ keepV8Coverage = false } = {}) {
@@ -348,8 +485,8 @@ function runCoverageAndHermeticGate() {
   const lcov = parseLcov(covProc.stdout);
   const failures = [];
   if (covProc.status !== 0) {
-    const errLines = String(covProc.stderr || '').split(/\r?\n/).filter((l) => /✖|Error|ERR_|AssertionError/.test(l)).slice(0, 12).join('\n    ');
-    failures.push(`Baseline test suite failed with exit ${covProc.status}:\n    ${errLines || covProc.stderr.slice(-600)}`);
+    const errLines = String(covProc.stderr || '').split(/\r?\n/).filter((l) => /✖|Error|ERR_|AssertionError|actual|expected|Input:/i.test(l)).slice(0, 40).join('\n    ');
+    failures.push(`Baseline test suite failed with exit ${covProc.status}:\n    ${errLines || covProc.stderr.slice(-1200)}`);
   }
 
   for (const [file, floor] of Object.entries(COVERAGE_THRESHOLDS)) {

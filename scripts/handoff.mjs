@@ -1,11 +1,27 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import {
+  MAX_DIRTY_HASH_FILES_LIMIT,
+  MAX_SUMMARY_COMMITS,
+  MAX_SUMMARY_FILES,
+  MAX_SUMMARY_COMMANDS,
+  MAX_HOP_SEC2_CHARS,
+  MAX_SUMMARY_INTENT_BYTES,
+  extractPorcelainBothPaths,
+  parseNumstatOutput,
+  extractLedgerCommitRefs,
+  extractSection2Summary,
+  buildUserIntentHighlights,
+  aggregateCrossHopVerification,
+  buildEvidenceBoundaries,
+  renderSummaryMarkdown,
+} from './summary-core.mjs';
 
 const require = createRequire(import.meta.url);
 const compactWatch = require('./compact-watch.cjs');
@@ -18,7 +34,6 @@ const CONTRACT_END = 'HANDOFF_CONTRACT_END -->';
 const GIT_TIMEOUT_MS = 15000;
 const MAX_GIT_BUFFER = 16 * 1024 * 1024;
 const MAX_DIRTY_HASH_BYTES = 256 * 1024;
-const MAX_DIRTY_HASH_FILES = 300;
 const MAX_USER_EXCERPT_CHARS = 480;
 const MAX_SUBSTANTIVE_USER_TURNS = 14;
 const MAX_USER_TIMELINE_BYTES = 8 * 1024;
@@ -26,11 +41,14 @@ const MAX_CMD_EVIDENCE_ITEMS = 12;
 const MAX_CMD_EVIDENCE_BYTES = 4 * 1024;
 const MAX_CMD_TAIL_CHARS = 160;
 const MAX_LINEAGE_HOPS = 8;
+const MAX_SUMMARY_HOPS = 64;
 
 const BOOLEAN_FLAGS = new Set([
   'dry-run', 'allow-no-project', 'off', 'force', 'no-adopt', 'skip-preflight', 'allow-todo', 'allow-unignored', 'help',
-  'no-baton', 'no-pin', 'archive-old', 'no-archive-old', 'apply', 'all-projects',
+  'no-baton', 'no-pin', 'archive-old', 'no-archive-old', 'archive-self', 'apply', 'all-projects',
 ]);
+const GIT_COMMIT_CMD_RE = /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--[a-z-]+(?:=\S+)?))*\s+commit\b/i;
+const GIT_COMMIT_OUT_RE = /^\[[^\]]+?\s+(?:\(root-commit\)\s+)?([0-9a-f]{7,64})\]\s+\S/gm;
 const HANDOFF_HOP_PREFIX_RE = /^([▶✓])#(\d+)\s+(.*)$/;
 const LEGACY_HANDOFF_PREFIX_RE = /^(?:\[交接\]|\[已交接(?:#(\d+))?\])\s+(.*)$/;
 const SLUG_LIKE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -44,6 +62,44 @@ const ACTIVE_VERIFY_TOKEN_RE =
   /\b(?:test|check|hvigor|pytest|unittest|npm|pnpm|yarn|cargo|cmake|ctest|gradle|mvn|go\s+test|vitest|jest|eslint|tsc|clang|msvc|run_device_gates|lock3_visual_gate|design-tokens)\b/i;
 
 const sha256File = (absPath) => createHash('sha256').update(readFileSync(absPath)).digest('hex');
+
+function safeRealpath(p) {
+  const abs = resolve(String(p || ''));
+  try {
+    return realpathSync(abs);
+  } catch {
+    let cur = abs;
+    const suffix = [];
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...suffix);
+      } catch {}
+    }
+  }
+}
+
+function resolveInvokedScriptPath() {
+  if (process.argv[1]) {
+    try {
+      if (normalizeComparePath(safeRealpath(process.argv[1])) === normalizeComparePath(safeRealpath(SCRIPT_PATH))) {
+        return resolve(process.argv[1]);
+      }
+    } catch {}
+  }
+  return SCRIPT_PATH;
+}
+
+function requireNonBooleanFlags(flags, names) {
+  for (const name of names) {
+    if (typeof flags[name] === 'boolean') {
+      throw new Error(`Flag "--${name}" requires a string value (got bare boolean flag).`);
+    }
+  }
+}
 
 function runGit(cwd, args, options = {}) {
   try {
@@ -203,7 +259,7 @@ function collectGitSnapshot(cwd, options = {}) {
 
   const dirtyFileHashes = {};
   let maxDirtyMtimeMs = null;
-  for (let i = 0; i < Math.min(statusPorcelain.length, MAX_DIRTY_HASH_FILES); i += 1) {
+  for (let i = 0; i < Math.min(statusPorcelain.length, MAX_DIRTY_HASH_FILES_LIMIT); i += 1) {
     const rel = extractPorcelainPath(statusPorcelain[i]);
     try {
       const st = statSync(join(repoRoot, rel));
@@ -485,7 +541,9 @@ function filterGitIgnoredPaths(repoRoot, relPaths) {
   return new Set((res.stdout || '').split(/\r?\n/).map((l) => toPosixPath(l.trim())).filter(Boolean));
 }
 
-export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
+export function extractTranscriptProvenance(transcriptPath, gitContext = null, options = {}) {
+  const includeFullCheckpointIndex = options.includeFullCheckpointIndex !== false;
+  const includeAllCommands = Boolean(options.includeAllCommands);
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return {
       available: false,
@@ -502,6 +560,9 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
       rootGoal: null,
       lineage: null,
       commandEvidence: [],
+      ...(includeAllCommands ? { allCommands: [] } : {}),
+      transcriptCommitShas: [],
+      trackedWriteCount: 0,
       recoveredFailures: [],
       recentErrors: [],
       isSubagent: false,
@@ -545,9 +606,11 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
   const allErrors = [];
   const rawCommands = [];
   const selfCommits = [];
+  const transcriptCommitShaSet = new Set();
   const rawRepoWrites = [];
   const editCountsByPath = new Map();
   const repoRoot = gitContext?.isGitRepo && gitContext?.repoRoot ? gitContext.repoRoot : null;
+  const gitIgnoreRoot = gitContext?.gitIgnoreRoot || repoRoot;
   const normRoot = repoRoot ? normalizeComparePath(repoRoot) : '';
 
   for (let i = 0; i < entries.length; i += 1) {
@@ -584,15 +647,18 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
             let exitCode = typeof paired.exit_code === 'number' ? paired.exit_code : null;
             let status = exitCode === 0 ? 'PASS' : exitCode !== null ? 'FAIL' : 'UNKNOWN';
             let tail = extractLastMeaningfulLine(gContent);
+            let rawOut = gContent;
 
             if (exitCode === null) {
               const bgM = gContent.match(/background task with task id:\s*[^\s]+\/task-(\d+)/i);
               if (bgM) {
                 tail = '';
+                rawOut = '';
                 const term = bgTaskTerminal.get(bgM[1]);
                 if (!term) status = 'RUNNING';
                 else if (term.kind === 'CANCELED') status = 'CANCELED';
                 else {
+                  rawOut = term.content;
                   const cm = term.content.match(/Command exited with code\s+(-?\d+)/i);
                   if (cm) {
                     exitCode = Number(cm[1]);
@@ -610,6 +676,12 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
             }
             const startStep = e.step_index ?? i;
             const startMs = parseIsoMs(e.created_at) ?? parseIsoMs(paired.created_at);
+            if ((status === 'PASS' || status === 'FAIL') && rawOut && GIT_COMMIT_CMD_RE.test(stripQuotedLiterals(cmd))) {
+              GIT_COMMIT_OUT_RE.lastIndex = 0;
+              for (const cm of rawOut.matchAll(GIT_COMMIT_OUT_RE)) {
+                transcriptCommitShaSet.add(cm[1].toLowerCase());
+              }
+            }
             const gitKind = classifyPureGitStageOrCommit(cmd);
             if (gitKind === 'commit') {
               if (status === 'PASS') {
@@ -624,6 +696,7 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
               startMs,
               summary: summary || cmd.slice(0, 72),
               cmd: cmd.length > 140 ? `${cmd.slice(0, 139)}…` : cmd,
+              cmdKey: cmd.toLowerCase(),
               dedupKey: (summary || cmd.slice(0, 96)).toLowerCase(),
               exitCode,
               status,
@@ -650,7 +723,7 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
     }
   }
 
-  const ignoredSet = filterGitIgnoredPaths(repoRoot, rawRepoWrites.map((w) => w.rel));
+  const ignoredSet = filterGitIgnoredPaths(gitIgnoreRoot, rawRepoWrites.map((w) => w.rel));
   const trackedWrites = rawRepoWrites.filter((w) => !ignoredSet.has(w.rel));
 
   const firstFail = new Map();
@@ -668,7 +741,7 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
     }
   }
 
-  const recentCmds = [...latestByKey.values()].slice(-MAX_CMD_EVIDENCE_ITEMS).map((c) => {
+  const annotateCommandStale = (c) => {
     const staleReasons = [];
     // Use `>=` so a parallel `edit_file` in the exact same step conservatively marks the command STALE.
     const hasEditAfter = trackedWrites.some((w) => w.step >= c.startStep);
@@ -686,8 +759,11 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
         );
       if (!isCleanSelfCommit) staleReasons.push('head_commit_newer');
     }
-    return { step: c.startStep, summary: c.summary, cmd: c.cmd, status: c.status, exitCode: c.exitCode, tail: c.tail, stale: staleReasons.length > 0, staleReasons };
-  });
+    return { step: c.startStep, startStep: c.startStep, summary: c.summary, cmd: c.cmd, cmdKey: c.cmdKey, status: c.status, exitCode: c.exitCode, tail: c.tail, stale: staleReasons.length > 0, staleReasons };
+  };
+
+  const recentCmds = [...latestByKey.values()].slice(-MAX_CMD_EVIDENCE_ITEMS).map(annotateCommandStale);
+  const allCommands = includeAllCommands ? rawCommands.map(annotateCommandStale) : undefined;
 
   const commandEvidence = [];
   let cmdBytes = 0;
@@ -737,7 +813,7 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
   const recentFailures = rawCommands.slice(-10).filter((c) => c.status === 'FAIL').length;
   const thrashing = hotEditedFiles.some((f) => f.edits >= 5) || recentFailures >= 3;
 
-  const fullIndex = indexFullTranscriptCheckpoints(transcriptPath);
+  const fullIndex = includeFullCheckpointIndex ? indexFullTranscriptCheckpoints(transcriptPath) : { fullPath: null, checkpoints: [] };
   return {
     available: true,
     transcriptPath: toPosixPath(transcriptPath),
@@ -753,6 +829,9 @@ export function extractTranscriptProvenance(transcriptPath, gitContext = null) {
     rootGoal,
     lineage,
     commandEvidence,
+    ...(includeAllCommands ? { allCommands } : {}),
+    transcriptCommitShas: [...transcriptCommitShaSet],
+    trackedWriteCount: trackedWrites.length,
     recoveredFailures: [...recovered.values()].slice(-5),
     recentErrors: allErrors.slice(-3),
     isSubagent,
@@ -788,7 +867,7 @@ function resolveOutputPath(gitSnapshot, ctx, flags = {}, now = new Date()) {
   if (flags.out) {
     const target = resolve(String(flags.out));
     if (gitSnapshot.isGitRepo && gitSnapshot.repoRoot && !flags['allow-unignored']) {
-      const rel = relative(gitSnapshot.repoRoot, target);
+      const rel = relative(safeRealpath(gitSnapshot.repoRoot), safeRealpath(target));
       if (rel && !rel.startsWith('..') && !isAbsolute(rel) && !runGit(gitSnapshot.repoRoot, ['check-ignore', '-q', toPosixPath(rel)]).ok) {
         throw new Error(`Refusing to write handoff to unignored repo path "${toPosixPath(rel)}". Choose a git-ignored path or pass --allow-unignored.`);
       }
@@ -830,7 +909,7 @@ async function fetchConversationMetadata(conversationId, env = process.env, fetc
 }
 
 function buildStartupPrompt(handoffPath, contract) {
-  const resumeCmd = `node "${toPosixPath(SCRIPT_PATH)}" resume "${toPosixPath(handoffPath)}"`;
+  const resumeCmd = `node "${toPosixPath(resolveInvokedScriptPath())}" resume "${toPosixPath(handoffPath)}"`;
   const sourceLink = contract?.source?.conversationId ? `conversation://${contract.source.conversationId}` : '(local session)';
   return [
     `请接管上一窗口的未完成工作（源会话：${sourceLink}）。`,
@@ -1004,11 +1083,11 @@ export function extractReferencedRepoFiles(md, repoRoot) {
   return [...found];
 }
 
-function readSessionLedger(ctx) {
+function readSessionLedger(ctx, parseOpts = {}) {
   const ledgerPath = compactWatch.resolveLedgerPath({ artifactDirectoryPath: ctx.artifactDir || '', transcriptPath: ctx.transcriptPath || '' });
   if (!ledgerPath || !existsSync(ledgerPath)) return { exists: false, path: ledgerPath ? toPosixPath(resolve(ledgerPath)) : null, parsed: null };
   try {
-    return { exists: true, path: toPosixPath(resolve(ledgerPath)), parsed: compactWatch.parsePlanLedger(readFileSync(ledgerPath, 'utf8'), { ledgerPath }) };
+    return { exists: true, path: toPosixPath(resolve(ledgerPath)), parsed: compactWatch.parsePlanLedger(readFileSync(ledgerPath, 'utf8'), { ledgerPath, ...parseOpts }) };
   } catch {
     return { exists: false, path: toPosixPath(resolve(ledgerPath)), parsed: null };
   }
@@ -1459,16 +1538,7 @@ function isCleanupSeedCandidate(c) {
   return CLEANUP_SUMMARY_SEED_RE.test(String(c?.state?.summary || ''));
 }
 
-export async function runCleanup(flags = {}, env = process.env, deps = {}) {
-  const allProjects = Boolean(flags['all-projects']);
-  const projectId = String(flags['project-id'] || env.ANTIGRAVITY_PROJECT_ID || '').trim() || null;
-  if (!projectId && !allProjects) {
-    throw new Error('Refusing to run cleanup across all projects without projectId. Pass --project-id <id> or --all-projects.');
-  }
-  const apply = Boolean(flags.apply);
-  const currentConvId = String(flags['conversation-id'] || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
-  const fetchImpl = deps.fetch ?? globalThis.fetch;
-
+async function listProjectConversations({ projectId, allProjects }, env, fetchImpl) {
   const allConvs = [];
   const seenIds = new Set();
   const seenTokens = new Set();
@@ -1503,6 +1573,11 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
     pageToken = nextToken;
   }
 
+  return { allConvs, truncated, warnings };
+}
+
+function discoverHandoffChains(allConvs, currentConvId, extraWarnings = []) {
+  const warnings = [...extraWarnings];
   const byId = new Map(allConvs.map((c) => [c.id, c]));
   const candidateIds = new Set(allConvs.filter(isCleanupSeedCandidate).map((c) => c.id));
   const ufParent = new Map();
@@ -1565,7 +1640,7 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
     }
   }
 
-  // Edge C (strictly restricted fallback): only unlinked singletons WITHOUT `handoff-root:` and WITHOUT explicit parent conflict.
+  // Edge C (strictly restricted fallback): only unlinked singletons WITHOUT `handoff-root:`, explicit parent ref, or `handoff-done`.
   const preGroups = new Map();
   for (const cid of candidateIds) {
     const root = find(cid);
@@ -1578,6 +1653,7 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
     const cid = members[0];
     const conv = byId.get(cid);
     if (getConversationRootTag(conv) || Boolean(extractSummaryConversationRef(conv))) continue;
+    if (getConversationTags(conv).includes('handoff-done')) continue;
     const base = parseHandoffTitle(getConversationDisplayTitle(conv)).baseTitle.trim().toLowerCase();
     if (base.length < 4 || base === 'handoff continuation') continue;
     const key = `${conv.metadata?.projectId || ''}::${base}`;
@@ -1601,7 +1677,8 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
   const scoreHead = (c) => {
     const noSucc = hasSuccessor.has(c.id) ? 0 : 1;
     const p = parseHandoffTitle(getConversationDisplayTitle(c));
-    const activeScore = p.kind === 'active' ? 2 : p.kind === 'handed_off' ? 0 : 1;
+    const isDone = getConversationTags(c).includes('handoff-done');
+    const activeScore = p.kind === 'active' ? 3 : isDone ? 2 : p.kind === 'handed_off' ? 0 : 1;
     const hopScore = p.hop ?? -1;
     const ts = Date.parse(c?.state?.updateTime || '') || 0;
     return [noSucc, activeScore, hopScore, ts];
@@ -1646,8 +1723,24 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
         }
       }
     }
-    chains.push({ label: baseLabel, size: members.length, keep, archive });
+    chains.push({ label: baseLabel, size: members.length, keep, archive, memberIds: members.map((m) => m.id) });
   }
+
+  return { candidateCount: candidateIds.size, warnings, chains, toArchive };
+}
+
+export async function runCleanup(flags = {}, env = process.env, deps = {}) {
+  const allProjects = Boolean(flags['all-projects']);
+  const projectId = String(flags['project-id'] || env.ANTIGRAVITY_PROJECT_ID || '').trim() || null;
+  if (!projectId && !allProjects) {
+    throw new Error('Refusing to run cleanup across all projects without projectId. Pass --project-id <id> or --all-projects.');
+  }
+  const apply = Boolean(flags.apply);
+  const currentConvId = String(flags['conversation-id'] || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+
+  const { allConvs, truncated, warnings: listWarnings } = await listProjectConversations({ projectId, allProjects }, env, fetchImpl);
+  const { candidateCount, warnings, chains, toArchive } = discoverHandoffChains(allConvs, currentConvId, listWarnings);
 
   const archived = [];
   const failed = [];
@@ -1667,12 +1760,809 @@ export async function runCleanup(flags = {}, env = process.env, deps = {}) {
     dryRun: !apply,
     scope: allProjects ? 'all_projects' : projectId,
     scannedCount: allConvs.length,
-    candidateCount: candidateIds.size,
+    candidateCount,
     truncated,
     warnings,
-    chains,
+    chains: chains.map(({ label, size, keep, archive }) => ({ label, size, keep, archive })),
     toArchive,
     archived,
+    failed,
+  };
+}
+
+function verifyGitCommitRefs(repoRoot, rawShas, headRef = 'HEAD') {
+  const results = new Map();
+  if (!repoRoot) return results;
+  const unique = [...new Set((Array.isArray(rawShas) ? rawShas : []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))];
+  if (!unique.length) return results;
+
+  const batch = runGit(repoRoot, ['cat-file', '--batch-check=%(objecttype) %(objectname)'], { input: `${unique.join('\n')}\n` });
+  const lines = batch.ok ? batch.stdout.split(/\r?\n/) : [];
+  const ancestorCache = new Map();
+
+  for (let i = 0; i < unique.length; i += 1) {
+    const raw = unique[i];
+    const line = String(lines[i] || '').trim();
+    if (!line.startsWith('commit ')) {
+      results.set(raw, { exists: false, fullSha: null, isAncestor: false });
+      continue;
+    }
+    const fullSha = line.slice(7).trim();
+    let isAncestor;
+    if (ancestorCache.has(fullSha)) {
+      isAncestor = ancestorCache.get(fullSha);
+    } else {
+      isAncestor = runGit(repoRoot, ['merge-base', '--is-ancestor', fullSha, headRef]).ok;
+      ancestorCache.set(fullSha, isAncestor);
+    }
+    results.set(raw, { exists: true, fullSha, isAncestor });
+  }
+  return results;
+}
+
+function parseGitLogEntries(stdout) {
+  const out = [];
+  for (const raw of String(stdout || '').split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+    const parts = raw.split('\x1f');
+    if (parts.length < 4) continue;
+    out.push({ sha: parts[0], shortSha: parts[1], committedAt: parts[2], subject: parts.slice(3).join('\x1f') });
+  }
+  return out;
+}
+
+function walkHandoffChain(ctx, currentTranscript, flags) {
+  const chainGaps = [];
+  const ancestorEntries = [];
+  const visited = new Set();
+  let chainReachedRoot = true;
+  let cursor = null;
+  let attachCurrentHop = true;
+  let currentContractMeta = null;
+
+  if (flags.handoff) {
+    const absH = resolve(String(flags.handoff));
+    if (!existsSync(absH)) throw new Error(`Handoff file not found: ${toPosixPath(absH)}`);
+    const md = readFileSync(absH, 'utf8');
+    const hc = parseHandoffContract(md);
+    const sameTranscript = Boolean(
+      hc.source?.transcriptPath &&
+        ctx.transcriptPath &&
+        normalizeComparePath(safeRealpath(hc.source.transcriptPath)) === normalizeComparePath(safeRealpath(ctx.transcriptPath)),
+    );
+    const sameConv = Boolean(hc.source?.conversationId && ctx.conversationId && hc.source.conversationId === ctx.conversationId);
+
+    if (sameTranscript || sameConv) {
+      currentContractMeta = { path: toPosixPath(absH), contract: hc, section2Summary: extractSection2Summary(md, MAX_HOP_SEC2_CHARS) };
+      visited.add(normalizeComparePath(safeRealpath(absH)));
+      cursor = hc.lineage?.parentHandoffPath || null;
+      if (!cursor && hc.lineage) {
+        chainReachedRoot = false;
+        chainGaps.push(`Handoff "${toPosixPath(absH)}" has lineage hop ${hc.lineage.hop} but missing parentHandoffPath.`);
+      }
+    } else {
+      cursor = absH;
+      if (!ctx.transcriptPath) attachCurrentHop = false;
+    }
+  } else {
+    cursor = currentTranscript.lineage?.parentHandoffPath || null;
+    if (!cursor && currentTranscript.lineage) {
+      chainReachedRoot = false;
+      chainGaps.push('Current session has handoff lineage in Turn 0 but missing parentHandoffPath.');
+    }
+  }
+
+  for (let depth = 0; depth < MAX_SUMMARY_HOPS && cursor; depth += 1) {
+    const normKey = normalizeComparePath(safeRealpath(cursor));
+    if (visited.has(normKey)) {
+      chainReachedRoot = false;
+      chainGaps.push(`Cycle detected in handoff chain at "${toPosixPath(cursor)}".`);
+      break;
+    }
+    visited.add(normKey);
+
+    if (!existsSync(cursor)) {
+      chainReachedRoot = false;
+      chainGaps.push(`Missing ancestor handoff file: "${toPosixPath(cursor)}".`);
+      break;
+    }
+    let md;
+    let contract;
+    try {
+      md = readFileSync(cursor, 'utf8');
+      contract = parseHandoffContract(md);
+    } catch (err) {
+      chainReachedRoot = false;
+      chainGaps.push(`Unreadable ancestor handoff "${toPosixPath(cursor)}": ${err.message}`);
+      break;
+    }
+
+    ancestorEntries.push({
+      handoffPath: toPosixPath(resolve(cursor)),
+      contract,
+      section2Summary: extractSection2Summary(md, MAX_HOP_SEC2_CHARS),
+    });
+
+    if (!contract.lineage) {
+      cursor = null;
+      break;
+    }
+    const nextParent = contract.lineage.parentHandoffPath || null;
+    if (!nextParent) {
+      chainReachedRoot = false;
+      chainGaps.push(`Ancestor handoff "${toPosixPath(cursor)}" (hop ${contract.lineage.hop}) has no parentHandoffPath.`);
+      cursor = null;
+      break;
+    }
+    if (depth === MAX_SUMMARY_HOPS - 1) {
+      chainReachedRoot = false;
+      chainGaps.push(`Reached MAX_SUMMARY_HOPS (${MAX_SUMMARY_HOPS}) cap; earlier ancestor handoffs were not traversed.`);
+      break;
+    }
+    cursor = nextParent;
+  }
+
+  ancestorEntries.reverse();
+  return { ancestorEntries, currentContractMeta, attachCurrentHop, chainReachedRoot, chainGaps };
+}
+
+export function runSummary(flags = {}, env = process.env) {
+  requireNonBooleanFlags(flags, ['since', 'handoff', 'cwd', 'out', 'format', 'artifact-dir', 'transcript', 'conversation-id', 'project-id']);
+  const format = String(flags.format || 'json').trim().toLowerCase();
+  if (format !== 'json' && format !== 'md') {
+    throw new Error(`Unsupported --format "${format}". Expected "json" or "md".`);
+  }
+
+  const ctx = resolveContextPaths(flags, env);
+  const finalGit = collectGitSnapshot(ctx.cwd);
+  if (finalGit.isGitRepo && finalGit.gitErrors.length > 0) {
+    throw new Error(`Refusing to generate summary with incomplete Git snapshot: ${finalGit.gitErrors.join('; ')}`);
+  }
+
+  const currentTranscript = extractTranscriptProvenance(ctx.transcriptPath, finalGit, {
+    includeFullCheckpointIndex: false,
+    includeAllCommands: true,
+  });
+  const warnings = [];
+  if (currentTranscript.isSubagent) {
+    warnings.push('Running summary inside a subagent context; invoke from the main session for complete chain/ledger results.');
+  }
+
+  const chainWalk = walkHandoffChain(ctx, currentTranscript, flags);
+  const chainGaps = [...chainWalk.chainGaps];
+  const hops = [];
+
+  for (let i = 0; i < chainWalk.ancestorEntries.length; i += 1) {
+    const ae = chainWalk.ancestorEntries[i];
+    const c = ae.contract;
+    const hopTranscriptPath = c.source?.transcriptPath || null;
+    let hopProv = null;
+    if (hopTranscriptPath && existsSync(hopTranscriptPath)) {
+      let hopHeadCommitTsMs = null;
+      if (c.workspace?.headSha && finalGit.isGitRepo && finalGit.repoRoot) {
+        const ct = runGit(finalGit.repoRoot, ['log', '-1', '--format=%ct', c.workspace.headSha]);
+        const sec = ct.ok ? Number(ct.stdout.trim()) : NaN;
+        if (Number.isFinite(sec) && sec > 0) hopHeadCommitTsMs = sec * 1000;
+      }
+      const hopGitCtx = c.workspace?.isGitRepo
+        ? {
+            isGitRepo: true,
+            repoRoot: c.workspace.repoRoot || finalGit.repoRoot,
+            gitIgnoreRoot: finalGit.isGitRepo ? finalGit.repoRoot : c.workspace.repoRoot,
+            headCommitTsMs: hopHeadCommitTsMs,
+            maxDirtyMtimeMs: null,
+          }
+        : null;
+      hopProv = extractTranscriptProvenance(hopTranscriptPath, hopGitCtx, {
+        includeFullCheckpointIndex: false,
+        includeAllCommands: true,
+      });
+    } else if (hopTranscriptPath) {
+      chainGaps.push(`Missing transcript for ancestor hop ${c.lineage?.hop ?? i}: "${hopTranscriptPath}".`);
+    }
+
+    hops.push({
+      hopIndex: hops.length,
+      hop: Number.isFinite(Number(c.lineage?.hop)) ? Number(c.lineage.hop) : i,
+      isCurrent: false,
+      conversationId: c.source?.conversationId || null,
+      slug: c.source?.slug || null,
+      title: c.source?.title || null,
+      baseTitle: c.source?.baseTitle || null,
+      createdAt: c.createdAt || null,
+      handoffPath: ae.handoffPath,
+      transcriptPath: hopTranscriptPath,
+      transcriptAvailable: Boolean(hopProv?.available),
+      headSha: c.workspace?.headSha || null,
+      branch: c.workspace?.branch || null,
+      statusPorcelain: Array.isArray(c.workspace?.statusPorcelain) ? c.workspace.statusPorcelain : [],
+      dirtyFileHashes: c.workspace?.dirtyFileHashes && typeof c.workspace.dirtyFileHashes === 'object' ? c.workspace.dirtyFileHashes : null,
+      compactions: c.source?.compactions ?? hopProv?.compactions ?? 0,
+      section2Summary: ae.section2Summary,
+      userRequests: hopProv?.userRequests || [],
+      commands: hopProv?.allCommands || [],
+      trackedWriteCount: hopProv?.trackedWriteCount ?? 0,
+      transcriptCommitShas: hopProv?.transcriptCommitShas || [],
+      contract: c,
+    });
+  }
+
+  if (chainWalk.attachCurrentHop) {
+    const cm = chainWalk.currentContractMeta;
+    const curHopNum =
+      cm && Number.isFinite(Number(cm.contract?.lineage?.hop))
+        ? Number(cm.contract.lineage.hop)
+        : currentTranscript.lineage?.hop ?? (hops.length > 0 ? hops[hops.length - 1].hop + 1 : 0);
+    hops.push({
+      hopIndex: hops.length,
+      hop: curHopNum,
+      isCurrent: true,
+      conversationId: ctx.conversationId || cm?.contract?.source?.conversationId || null,
+      slug: cm?.contract?.source?.slug || null,
+      title: cm?.contract?.source?.title || null,
+      baseTitle: cm?.contract?.source?.baseTitle || null,
+      createdAt: new Date().toISOString(),
+      handoffPath: cm?.path || null,
+      transcriptPath: currentTranscript.transcriptPath,
+      transcriptAvailable: Boolean(currentTranscript.available),
+      headSha: finalGit.headSha,
+      branch: finalGit.branch,
+      statusPorcelain: finalGit.statusPorcelain,
+      dirtyFileHashes: finalGit.dirtyFileHashes,
+      compactions: currentTranscript.compactions,
+      section2Summary: cm?.section2Summary || '',
+      userRequests: currentTranscript.userRequests,
+      commands: currentTranscript.allCommands || [],
+      trackedWriteCount: currentTranscript.trackedWriteCount ?? 0,
+      transcriptCommitShas: currentTranscript.transcriptCommitShas || [],
+      contract: cm?.contract || null,
+    });
+  }
+
+  // Ledger reconciliation (with fallback to latest hop contract ledger.sourcePath when invoked in bare terminal without artifactDir).
+  let ledgerInfo = readSessionLedger(ctx, { includeClosedItems: true });
+  if (!ledgerInfo.exists) {
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+      const sp = hops[i].contract?.ledger?.sourcePath;
+      if (sp && existsSync(sp)) {
+        try {
+          ledgerInfo = {
+            exists: true,
+            path: toPosixPath(resolve(sp)),
+            parsed: compactWatch.parsePlanLedger(readFileSync(sp, 'utf8'), { ledgerPath: sp, includeClosedItems: true }),
+          };
+          break;
+        } catch {}
+      }
+    }
+  }
+
+  const lp = ledgerInfo.parsed;
+  let completionState = 'NO_LEDGER';
+  if (ledgerInfo.exists && lp) {
+    const isComplete = !lp.unparsedFallback && lp.totalCount > 0 && lp.openCount === 0 && lp.unmarkedCount === 0;
+    completionState = isComplete ? 'COMPLETE' : 'INCOMPLETE';
+  }
+
+  const candidateLedgerRefs = ledgerInfo.exists && lp ? extractLedgerCommitRefs(lp) : [];
+  const allTranscriptShas = hops.flatMap((h) => h.transcriptCommitShas || []);
+  const verifiedRefMap =
+    finalGit.isGitRepo && finalGit.headSha
+      ? verifyGitCommitRefs(
+          finalGit.repoRoot,
+          [...allTranscriptShas, ...candidateLedgerRefs.map((r) => r.sha)],
+          'HEAD',
+        )
+      : new Map();
+
+  const verifiedCommitRefs = [];
+  const phantomCommitRefs = [];
+  if (finalGit.isGitRepo && finalGit.headSha) {
+    for (const ref of candidateLedgerRefs) {
+      const v = verifiedRefMap.get(ref.sha);
+      if (v?.exists && v?.isAncestor) verifiedCommitRefs.push({ sha: ref.sha, fullSha: v.fullSha, itemPreview: ref.itemPreview });
+      else phantomCommitRefs.push({ sha: ref.sha, reason: v?.exists ? 'not_ancestor_of_head' : 'not_found', itemPreview: ref.itemPreview });
+    }
+  }
+
+  // Resolve 5-level Git base & range.
+  const repoRoot = finalGit.isGitRepo ? finalGit.repoRoot : null;
+  let baseSha = null;
+  let baseIsEmptyTree = false;
+  let emptyTreeSha = null;
+  let baseSource = 'none';
+
+  const earliestContract = chainWalk.ancestorEntries[0]?.contract || chainWalk.currentContractMeta?.contract || null;
+  const hop0RawShas = hops[0]?.transcriptCommitShas || [];
+  const hop0VerifiedCommits = [];
+  if (repoRoot && finalGit.headSha && hop0RawShas.length > 0) {
+    const hop0Upper = hops[0].headSha && verifyGitCommitRefs(repoRoot, [hops[0].headSha], 'HEAD').get(hops[0].headSha.toLowerCase())?.isAncestor ? hops[0].headSha : 'HEAD';
+    const hop0Map = hop0Upper === 'HEAD' ? verifiedRefMap : verifyGitCommitRefs(repoRoot, hop0RawShas, hop0Upper);
+    for (const raw of hop0RawShas) {
+      const info = hop0Map.get(raw);
+      if (info?.exists && info?.isAncestor) hop0VerifiedCommits.push(info.fullSha);
+    }
+  }
+
+  if (flags.since) {
+    if (!repoRoot || !finalGit.headSha) {
+      throw new Error('Cannot resolve --since outside a Git repository with commits.');
+    }
+    const sinceArg = String(flags.since).trim();
+    const rev = runGit(repoRoot, ['rev-parse', '--verify', `${sinceArg}^{commit}`]);
+    if (!rev.ok || !rev.stdout.trim()) {
+      throw new Error(`Invalid --since revision "${sinceArg}": not a valid commit.`);
+    }
+    const fullSince = rev.stdout.trim();
+    if (!runGit(repoRoot, ['merge-base', '--is-ancestor', fullSince, 'HEAD']).ok) {
+      throw new Error(`Invalid --since revision "${sinceArg}" (${fullSince.slice(0, 10)}): not an ancestor of HEAD.`);
+    }
+    baseSha = fullSince;
+    baseSource = 'explicit_since';
+  } else if (repoRoot && finalGit.headSha) {
+    if (chainWalk.chainReachedRoot && hop0VerifiedCommits.length > 0) {
+      const uniq = [...new Set(hop0VerifiedCommits)];
+      let earliest = uniq[0];
+      let maxDist = -1;
+      for (const sha of uniq) {
+        const cnt = runGit(repoRoot, ['rev-list', '--count', `${sha}..HEAD`]);
+        const d = cnt.ok ? Number.parseInt(cnt.stdout.trim(), 10) : -1;
+        if (Number.isFinite(d) && d > maxDist) {
+          maxDist = d;
+          earliest = sha;
+        }
+      }
+      const parentRes = runGit(repoRoot, ['rev-parse', '--verify', `${earliest}^1`]);
+      if (!parentRes.ok) {
+        baseIsEmptyTree = true;
+        const et = runGit(repoRoot, ['hash-object', '-t', 'tree', '--stdin'], { input: '' });
+        emptyTreeSha = et.ok && et.stdout.trim() ? et.stdout.trim() : '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+      } else {
+        baseSha = parentRes.stdout.trim();
+      }
+      baseSource = hops.length === 1 ? 'current_session_first_commit_parent' : 'hop0_first_transcript_commit_parent';
+    } else if (hops.length === 1 && hop0RawShas.length > 0) {
+      baseSource = 'history_rewritten';
+      warnings.push('transcript_commits_unreachable: commits logged in this session are no longer ancestors of HEAD.');
+    } else if (earliestContract) {
+      const anchor = !earliestContract.lineage
+        ? { sha: earliestContract.workspace?.headSha || null, source: 'root_handoff_head' }
+        : earliestContract.lineage.rootHeadSha
+          ? { sha: earliestContract.lineage.rootHeadSha, source: 'root_handoff_head' }
+          : earliestContract.workspace?.headSha
+            ? { sha: earliestContract.workspace.headSha, source: 'earliest_readable_handoff_head' }
+            : null;
+      if (anchor?.sha) {
+        const info = verifyGitCommitRefs(repoRoot, [anchor.sha], 'HEAD').get(anchor.sha.toLowerCase());
+        if (info?.exists && info?.isAncestor) {
+          baseSha = info.fullSha;
+          baseSource = anchor.source;
+          if (anchor.source === 'earliest_readable_handoff_head') {
+            warnings.push(`Root handoff anchor unavailable; fell back to earliest readable hop HEAD (${info.fullSha.slice(0, 10)}).`);
+          }
+        } else {
+          baseSource = 'history_rewritten';
+        }
+      }
+    }
+  }
+
+  let totalCommitCount = 0;
+  let commits = [];
+  let netDiff = { filesChanged: 0, insertions: 0, deletions: 0, binaryFiles: 0, files: [], omittedFilesCount: 0 };
+  let attributionMode = 'unattributed_full_range';
+  let chainAuthoredCommits = [];
+  let otherBranchCommits = [];
+  let chainAuthoredFiles = [];
+  const perHopCommits = [];
+
+  if (repoRoot && finalGit.headSha && (baseSha || baseIsEmptyTree)) {
+    const rangeArgs = baseIsEmptyTree ? ['HEAD'] : [`${baseSha}..HEAD`];
+    const cntRes = runGit(repoRoot, ['rev-list', '--count', ...rangeArgs]);
+    totalCommitCount = cntRes.ok ? Number.parseInt(cntRes.stdout.trim(), 10) || 0 : 0;
+
+    const logRes = runGit(repoRoot, ['log', '-n', String(MAX_SUMMARY_COMMITS), '--format=%H%x1f%h%x1f%cI%x1f%s', ...rangeArgs]);
+    if (logRes.ok) commits = parseGitLogEntries(logRes.stdout);
+
+    const diffBase = baseIsEmptyTree ? emptyTreeSha : baseSha;
+    const numstatRes = runGit(repoRoot, ['diff', '--numstat', '--no-renames', diffBase, 'HEAD']);
+    if (numstatRes.ok) netDiff = parseNumstatOutput(numstatRes.stdout, MAX_SUMMARY_FILES);
+
+    // U1: Shared-branch attribution split using canonical 40-hex SHAs from all hops' transcripts + verified ledger refs.
+    const chainAuthoredShaSet = new Set();
+    for (const raw of allTranscriptShas) {
+      const v = verifiedRefMap.get(raw);
+      if (v?.exists && v?.isAncestor && v.fullSha) chainAuthoredShaSet.add(v.fullSha);
+    }
+    for (const v of verifiedCommitRefs) {
+      if (v.fullSha) chainAuthoredShaSet.add(v.fullSha);
+    }
+
+    for (const c of commits) {
+      if (chainAuthoredShaSet.has(c.sha)) chainAuthoredCommits.push(c);
+      else otherBranchCommits.push(c);
+    }
+    if (chainAuthoredCommits.length > 0) {
+      attributionMode = 'split_by_chain_evidence';
+      if (otherBranchCommits.length > 0) {
+        const dt = runGit(
+          repoRoot,
+          ['diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '--name-only', '-r', '--stdin'],
+          { input: `${chainAuthoredCommits.map((c) => c.sha).join('\n')}\n` },
+        );
+        if (dt.ok) {
+          chainAuthoredFiles = [...new Set(dt.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))].sort();
+        }
+      }
+    } else {
+      chainAuthoredCommits = [];
+      otherBranchCommits = [];
+      attributionMode = 'unattributed_full_range';
+    }
+
+    // Per-hop commit partitioning (short-circuit for single hop; monotonic non-rewinding for multi-hop).
+    if (hops.length === 1) {
+      perHopCommits.push({ hop: hops[0].hop, slug: hops[0].slug, commits, boundaryStatus: 'ok' });
+    } else {
+      const hopHeadRefs = verifyGitCommitRefs(repoRoot, hops.map((h) => h.headSha).filter(Boolean), 'HEAD');
+      let prevBoundary = baseSha;
+      let prevIsEmpty = baseIsEmptyTree;
+      for (const h of hops) {
+        const hv = h.headSha ? hopHeadRefs.get(h.headSha.toLowerCase()) : null;
+        if (!hv?.exists || !hv?.isAncestor) {
+          perHopCommits.push({ hop: h.hop, slug: h.slug, commits: [], boundaryStatus: 'rewritten_or_missing' });
+          continue;
+        }
+        const hopFull = hv.fullSha;
+        if (!prevIsEmpty && prevBoundary && hopFull !== prevBoundary && !runGit(repoRoot, ['merge-base', '--is-ancestor', prevBoundary, hopFull]).ok) {
+          perHopCommits.push({ hop: h.hop, slug: h.slug, commits: [], boundaryStatus: 'before_since_baseline' });
+          continue;
+        }
+        if (!prevIsEmpty && prevBoundary === hopFull) {
+          perHopCommits.push({ hop: h.hop, slug: h.slug, commits: [], boundaryStatus: 'ok' });
+          continue;
+        }
+        const hRange = prevIsEmpty ? [hopFull] : [`${prevBoundary}..${hopFull}`];
+        const hLog = runGit(repoRoot, ['log', '-n', String(MAX_SUMMARY_COMMITS), '--format=%H%x1f%h%x1f%cI%x1f%s', ...hRange]);
+        perHopCommits.push({ hop: h.hop, slug: h.slug, commits: hLog.ok ? parseGitLogEntries(hLog.stdout) : [], boundaryStatus: 'ok' });
+        prevBoundary = hopFull;
+        prevIsEmpty = false;
+      }
+    }
+  }
+
+  // U3 + D6: Cross-hop verification aggregation with per-hop changedFilesSinceHop (including old + new dirty porcelain both-sides).
+  const hopStreams = hops.map((h) => {
+    let changedFilesSinceHop = [];
+    let changedFilesKnown = false;
+    if (!h.isCurrent && repoRoot && finalGit.headSha && h.headSha) {
+      const hv = verifyGitCommitRefs(repoRoot, [h.headSha], 'HEAD').get(h.headSha.toLowerCase());
+      if (hv?.exists && hv?.isAncestor) {
+        const diffRes = h.headSha === finalGit.headSha ? { ok: true, stdout: '' } : runGit(repoRoot, ['diff', '--name-only', hv.fullSha, 'HEAD']);
+        if (diffRes.ok) {
+          const fileSet = new Set(diffRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+          for (const line of h.statusPorcelain || []) {
+            for (const p of extractPorcelainBothPaths(line)) fileSet.add(p);
+          }
+          for (const line of finalGit.statusPorcelain || []) {
+            for (const p of extractPorcelainBothPaths(line)) fileSet.add(p);
+          }
+          changedFilesSinceHop = [...fileSet].sort();
+          changedFilesKnown = true;
+        }
+      }
+    }
+    return {
+      hopIndex: h.hopIndex,
+      hop: h.hop,
+      isCurrent: h.isCurrent,
+      headSha: h.headSha,
+      statusPorcelain: h.statusPorcelain,
+      dirtyFileHashes: h.dirtyFileHashes,
+      trackedWriteCount: h.trackedWriteCount,
+      transcriptAvailable: h.transcriptAvailable,
+      commands: h.commands,
+      changedFilesSinceHop,
+      changedFilesKnown,
+    };
+  });
+
+  const verification = aggregateCrossHopVerification(hopStreams, finalGit, MAX_SUMMARY_COMMANDS);
+  const intent = buildUserIntentHighlights(hops, MAX_SUMMARY_INTENT_BYTES);
+
+  const rootTitle =
+    earliestContract?.lineage?.rootTitle ||
+    earliestContract?.source?.baseTitle ||
+    currentTranscript.lineage?.rootTitle ||
+    hops[0]?.baseTitle ||
+    hops[0]?.title ||
+    null;
+  const rootGoal =
+    earliestContract?.lineage?.rootGoal ||
+    earliestContract?.source?.rootGoal ||
+    currentTranscript.rootGoal ||
+    null;
+  const rootConversationId =
+    earliestContract?.lineage?.rootConversationId ||
+    earliestContract?.source?.conversationId ||
+    currentTranscript.lineage?.rootConversationId ||
+    hops[0]?.conversationId ||
+    null;
+
+  const summary = {
+    ok: true,
+    generatedAt: new Date().toISOString(),
+    completionState,
+    warnings,
+    chain: {
+      hopCount: hops.length,
+      currentHop: hops.length ? hops[hops.length - 1].hop : 0,
+      chainReachedRoot: chainWalk.chainReachedRoot,
+      rootConversationId,
+      rootTitle,
+      rootGoal,
+      chainGaps,
+      userIntentHighlights: intent.items,
+      userIntentTruncated: intent.truncated,
+      hops: hops.map((h) => ({
+        hop: h.hop,
+        isCurrent: h.isCurrent,
+        conversationId: h.conversationId,
+        slug: h.slug,
+        headSha: h.headSha,
+        branch: h.branch,
+        compactions: h.compactions,
+        handoffPath: h.handoffPath,
+        transcriptAvailable: h.transcriptAvailable,
+        section2Summary: h.section2Summary,
+      })),
+    },
+    git: {
+      cwd: finalGit.cwd,
+      isGitRepo: finalGit.isGitRepo,
+      repoRoot: finalGit.repoRoot,
+      branch: finalGit.branch,
+      headSha: finalGit.headSha,
+      headShort: finalGit.headShort,
+      baseSha,
+      baseIsEmptyTree,
+      baseSource,
+      totalCommitCount,
+      commits,
+      attributionMode,
+      chainAuthoredCommits,
+      otherBranchCommits,
+      chainAuthoredFiles,
+      perHopCommits,
+      netDiff,
+      uncommitted: {
+        count: finalGit.statusPorcelain.length,
+        statusPorcelain: finalGit.statusPorcelain,
+        diffStat: finalGit.diffStat,
+      },
+    },
+    ledger: {
+      exists: ledgerInfo.exists,
+      path: ledgerInfo.path,
+      completionState,
+      summaryLine: lp?.summaryLine || '',
+      totalCount: lp?.totalCount ?? 0,
+      doneCount: lp?.doneCount ?? 0,
+      droppedCount: lp?.droppedCount ?? 0,
+      openCount: lp?.openCount ?? 0,
+      unmarkedCount: lp?.unmarkedCount ?? 0,
+      unparsedFallback: Boolean(lp?.unparsedFallback),
+      pinnedNotesText: lp?.pinnedNotesText || '',
+      waves: (lp?.sections || []).map((s) => ({
+        name: s.name,
+        doneCount: s.doneCount,
+        droppedCount: s.droppedCount,
+        openCount: s.openCount,
+        unmarkedCount: s.unmarkedCount,
+        doneItems: s.doneItems || [],
+        droppedItems: s.droppedItems || [],
+        openItems: s.openItems || [],
+      })),
+      verifiedCommitRefs,
+      phantomCommitRefs,
+    },
+    verification,
+  };
+
+  summary.evidenceBoundaries = buildEvidenceBoundaries(summary);
+  summary.confidenceWarnings = summary.evidenceBoundaries.confidenceWarnings;
+  summary.markdown = renderSummaryMarkdown(summary);
+
+  if (flags.out) {
+    const outPath = resolveOutputPath(finalGit, ctx, flags);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, summary.markdown, 'utf8');
+    let gitCleanAfterWrite = true;
+    if (finalGit.isGitRepo && finalGit.repoRoot) {
+      const after = runGit(finalGit.repoRoot, ['status', '--porcelain=v1', '-uall']);
+      gitCleanAfterWrite = after.ok && JSON.stringify(after.stdout.split(/\r?\n/).filter(Boolean).sort()) === JSON.stringify(finalGit.statusPorcelain);
+    }
+    summary.outPath = toPosixPath(outPath);
+    summary.outUri = toFileUri(outPath);
+    summary.gitCleanAfterWrite = gitCleanAfterWrite;
+  }
+
+  return summary;
+}
+
+export async function runFinish(flags = {}, env = process.env, deps = {}) {
+  requireNonBooleanFlags(flags, ['conversation-id', 'project-id', 'cwd', 'artifact-dir', 'transcript']);
+  const targetConvId = String(flags['conversation-id'] || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  if (!targetConvId) {
+    throw new Error('Refusing to run finish without target conversationId. Run inside an active Antigravity session or pass --conversation-id <id>.');
+  }
+
+  const apply = Boolean(flags.apply);
+  const force = Boolean(flags.force);
+  const archiveOld = Boolean(flags['archive-old']);
+  const archiveSelf = Boolean(flags['archive-self']);
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+
+  const ctx = resolveContextPaths(flags, env);
+  const transcript = extractTranscriptProvenance(ctx.transcriptPath, null, { includeFullCheckpointIndex: false });
+  if (!flags['conversation-id'] && transcript.isSubagent) {
+    throw new Error('Refusing to run finish inside a subagent session. Invoke from the main session or pass --conversation-id <id>.');
+  }
+
+  // Strictly fetch live target conversation (never swallow errors via fetchConversationMetadata -> prevents tag wipe & RUNNING bypass).
+  const targetConv = await callConversationService('GetConversation', { conversationId: targetConvId }, env, fetchImpl, 5000);
+
+  const blockers = [];
+  const warnings = [];
+
+  // Gate #1: Plan ledger completeness
+  const ledgerInfo = readSessionLedger(ctx);
+  if (ledgerInfo.exists && ledgerInfo.parsed && (ledgerInfo.parsed.openCount > 0 || ledgerInfo.parsed.unmarkedCount > 0 || ledgerInfo.parsed.unparsedFallback)) {
+    blockers.push(
+      `Plan ledger still has unfinished items (open=${ledgerInfo.parsed.openCount}, unmarked=${ledgerInfo.parsed.unmarkedCount}, unparsedFallback=${Boolean(ledgerInfo.parsed.unparsedFallback)}). Resolve or pass --force.`,
+    );
+  }
+
+  // Gate #2: Git working tree cleanliness (including git status failures)
+  const git = collectGitSnapshot(ctx.cwd);
+  if (git.isGitRepo && (git.gitErrors.length > 0 || git.statusPorcelain.length > 0)) {
+    if (git.gitErrors.length > 0) blockers.push(`Git status check failed: ${git.gitErrors.join('; ')}`);
+    if (git.statusPorcelain.length > 0) blockers.push(`Git working tree has ${git.statusPorcelain.length} uncommitted change(s). Commit/stash or pass --force.`);
+  }
+
+  // Gate #3: External active target guard (allow current session itself since running `finish` reports RUN_STATE_RUNNING on self)
+  const runState = targetConv?.state?.runState || '';
+  const callerConvId = String(env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  if ((runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') && targetConvId !== callerConvId) {
+    blockers.push(`Target conversation "${targetConvId}" is currently ${runState}. Wait for it to finish or pass --force.`);
+  }
+
+  // Pre-validate `--archive-old` BEFORE any UpdateConversation call (never bypassable by `--force`).
+  let oldToArchive = [];
+  if (archiveOld) {
+    const targetProj = String(targetConv?.metadata?.projectId || '').trim() || null;
+    const flagProj = String(flags['project-id'] || '').trim() || null;
+    if (flagProj && targetProj && flagProj !== targetProj) {
+      throw new Error(`Refusing --archive-old: --project-id "${flagProj}" conflicts with target conversation projectId "${targetProj}".`);
+    }
+    const projectId = flagProj || targetProj || String(env.ANTIGRAVITY_PROJECT_ID || '').trim() || null;
+    if (!projectId) {
+      throw new Error('Refusing --archive-old without projectId. Pass --project-id <id>.');
+    }
+    const { allConvs, warnings: listWarnings } = await listProjectConversations({ projectId, allProjects: false }, env, fetchImpl);
+    const discovered = discoverHandoffChains(allConvs, callerConvId, listWarnings);
+    warnings.push(...discovered.warnings);
+    const matchingChain = discovered.chains.find((ch) => ch.memberIds.includes(targetConvId));
+    if (!matchingChain) {
+      throw new Error(`Refusing --archive-old: target conversation "${targetConvId}" was not found in active project handoff chains.`);
+    }
+    const keepEntry = matchingChain.keep.find((k) => k.id === targetConvId);
+    if (!keepEntry || (keepEntry.reason !== 'chain_head' && keepEntry.reason !== 'singleton')) {
+      throw new Error(`Refusing --archive-old: target conversation "${targetConvId}" is not an unambiguous chain head (reason=${keepEntry?.reason || 'not_head'}).`);
+    }
+    oldToArchive = matchingChain.archive.filter((a) => a.id !== targetConvId);
+  }
+
+  if (blockers.length > 0 && !force) {
+    return {
+      ok: false,
+      status: 'BLOCKED',
+      dryRun: !apply,
+      conversationId: targetConvId,
+      ledgerChecked: ledgerInfo.exists,
+      blockers,
+      warnings,
+      targetAnnotations: null,
+      oldToArchive,
+      applied: false,
+      archivedOld: [],
+      failed: [],
+    };
+  }
+
+  // Scheme A closeout annotations: only rewrite title with `✓#K` for handoff conversations; preserve ordinary non-handoff titles.
+  const liveAnnTitle = String(targetConv?.annotations?.title || '').trim() || null;
+  const lineageRootTitle = transcript.lineage?.rootTitle || null;
+  const parsedLive = parseHandoffTitle(liveAnnTitle, null, lineageRootTitle);
+  const existingAllTags = getConversationTags(targetConv);
+  const isHandoffConv =
+    parsedLive.kind !== 'plain' ||
+    existingAllTags.some((t) => t === 'handoff' || t.startsWith('handoff-root:')) ||
+    Boolean(transcript.lineage) ||
+    oldToArchive.length > 0;
+  const currentHop = Math.max(0, Number(transcript.lineage?.hop) || 0, parsedLive.hop ?? 0);
+  const closedTitle = isHandoffConv
+    ? formatHandedOffSourceTitle(liveAnnTitle, { currentHop, knownSlug: parsedLive.slug, lineageRootTitle })
+    : null;
+  const existingAnnTags = Array.isArray(targetConv?.annotations?.tags)
+    ? targetConv.annotations.tags.filter((t) => typeof t === 'string' && t.trim())
+    : [];
+  const nextTags = [...new Set([...existingAnnTags, 'handoff-done'])];
+  const targetAnnotations = {
+    ...(closedTitle ? { title: closedTitle } : {}),
+    pinned: false,
+    tags: nextTags,
+    ...(archiveSelf ? { archived: true } : {}),
+  };
+
+  if (!apply) {
+    return {
+      ok: true,
+      status: 'DRY_RUN',
+      dryRun: true,
+      conversationId: targetConvId,
+      ledgerChecked: ledgerInfo.exists,
+      blockers,
+      warnings,
+      targetAnnotations,
+      oldToArchive,
+      applied: false,
+      archivedOld: [],
+      failed: [],
+    };
+  }
+
+  // Apply target update first; if it throws, abort immediately without archiving old windows (zero baton-drop).
+  await callConversationService('UpdateConversation', { conversationId: targetConvId, annotations: targetAnnotations }, env, fetchImpl, 5000);
+
+  // Clear one-shot Stop ticket ONLY on self closeout (never overwrite caller state when finishing an external targetConvId).
+  if (ctx.transcriptPath && callerConvId && targetConvId === callerConvId) {
+    try {
+      const statePath = compactWatch.resolveStatePath({
+        artifactDirectoryPath: ctx.artifactDir || '',
+        conversationId: ctx.conversationId || '',
+        transcriptPath: ctx.transcriptPath,
+      });
+      const prev = compactWatch.readState(statePath);
+      if (prev && typeof prev.pendingStopCheckAt === 'number') {
+        compactWatch.writeStateAtomic(statePath, buildNextStatePreservingSameTranscript(prev, ctx, { pendingStopCheckAt: null }));
+      }
+    } catch {}
+  }
+
+  const archivedOld = [];
+  const failed = [];
+  for (const item of oldToArchive) {
+    try {
+      await callConversationService('UpdateConversation', { conversationId: item.id, annotations: { archived: true, pinned: false } }, env, fetchImpl, 5000);
+      archivedOld.push(item.id);
+    } catch (err) {
+      failed.push({ id: item.id, title: item.title, error: err.message });
+    }
+  }
+
+  return {
+    ok: failed.length === 0,
+    status: failed.length === 0 ? 'FINISHED' : 'PARTIAL',
+    dryRun: false,
+    conversationId: targetConvId,
+    ledgerChecked: ledgerInfo.exists,
+    blockers,
+    warnings,
+    targetAnnotations,
+    oldToArchive,
+    applied: true,
+    archivedOld,
     failed,
   };
 }
@@ -1750,7 +2640,7 @@ async function main() {
       return;
     }
     if (command === 'launch') {
-      if (!positional[0]) { process.stderr.write('Usage: handoff.mjs launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-baton]\n'); process.exitCode = 1; return; }
+      if (!positional[0]) { process.stderr.write('Usage: handoff.mjs launch <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-archive-old] [--no-baton]\n'); process.exitCode = 1; return; }
       return void process.stdout.write(`${JSON.stringify(await runLaunch(positional[0], flags), null, 2)}\n`);
     }
     if (command === 'cleanup') {
@@ -1759,17 +2649,32 @@ async function main() {
       if (!res.ok) process.exitCode = 1;
       return;
     }
+    if (command === 'summary') {
+      const res = runSummary(flags);
+      if (String(flags.format || 'json').trim().toLowerCase() === 'md') {
+        process.stdout.write(`${res.markdown}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      }
+      return;
+    }
+    if (command === 'finish') {
+      const res = await runFinish(flags);
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      if (!res.ok) process.exitCode = res.status === 'BLOCKED' ? 2 : 1;
+      return;
+    }
     if (command === 'mute') return void process.stdout.write(`${JSON.stringify(runMute(flags), null, 2)}\n`);
     if (command === 'status') return void process.stdout.write(`${JSON.stringify(runStatus(flags), null, 2)}\n`);
     if (command === 'prompt') {
       if (!positional[0]) { process.stderr.write('Usage: handoff.mjs prompt <handoff-file>\n'); process.exitCode = 1; return; }
       return void process.stdout.write(`${buildStartupPrompt(resolve(positional[0]), parseHandoffContract(readFileSync(resolve(positional[0]), 'utf8')))}\n`);
     }
-    process.stdout.write('session-handoff deterministic CLI (v3.1)\nCommands:\n  collect [--cwd <dir>] [--slug <topic>] [--out <path>]\n  resume  <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]\n  launch  <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-baton]\n  cleanup [--apply] [--project-id <id>] [--all-projects]\n  prompt  <handoff-file>\n  status  [--transcript <path>] [--artifact-dir <dir>]\n  mute    [--off]\n');
+    process.stdout.write('session-handoff deterministic CLI (v3.2)\nCommands:\n  collect [--cwd <dir>] [--slug <topic>] [--out <path>]\n  resume  <handoff-file> [--cwd <dir>] [--artifact-dir <dir>] [--force] [--no-adopt]\n  launch  <handoff-file> [--model <id>] [--title <str>] [--dry-run] [--skip-preflight] [--allow-todo] [--no-pin] [--archive-old] [--no-archive-old] [--no-baton]\n  summary [--since <rev>] [--handoff <path>] [--cwd <dir>] [--out <path>] [--format json|md] [--allow-unignored]\n  finish  [--apply] [--force] [--archive-old] [--archive-self] [--conversation-id <id>] [--project-id <id>]\n  cleanup [--apply] [--project-id <id>] [--all-projects]\n  prompt  <handoff-file>\n  status  [--transcript <path>] [--artifact-dir <dir>]\n  mute    [--off]\n');
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
     process.exitCode = 1;
   }
 }
 
-if (process.argv[1] && normalizeComparePath(process.argv[1]) === normalizeComparePath(SCRIPT_PATH)) await main();
+if (process.argv[1] && normalizeComparePath(safeRealpath(process.argv[1])) === normalizeComparePath(safeRealpath(SCRIPT_PATH))) await main();

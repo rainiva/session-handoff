@@ -331,6 +331,8 @@ const makeSection = (headingLine, name, pinnedCandidate, pinnedLevel = 0) => ({
   rawBodyLines: [],
   notes: [],
   openItems: [],
+  doneItems: [],
+  droppedItems: [],
   todoCount: 0,
   inProgressCount: 0,
   doneCount: 0,
@@ -386,6 +388,7 @@ function parsePlanLedger(rawText, options = {}) {
   const clean = text.replace(/^\uFEFF/, '');
   const maxBytes = parsePositiveInt(options.maxBytes, LEDGER_MAX_INJECT_BYTES, false);
   const pinnedMaxBytes = parsePositiveInt(options.pinnedMaxBytes, PINNED_NOTES_MAX_BYTES, false);
+  const includeClosedItems = Boolean(options.includeClosedItems);
   const lines = clean.split(/\r?\n/);
   const fencedMask = collectClosedFencedLines(lines);
 
@@ -469,18 +472,24 @@ function parsePlanLedger(rawText, options = {}) {
         else cur.todoCount += 1;
         const itemObj = { lines: [line], inProgress, unmarked: false };
         cur.openItems.push(itemObj);
-        activeItem = { indent, open: true, itemObj };
+        activeItem = { indent, itemObj };
       } else {
-        if (mark === '~') cur.droppedCount += 1;
-        else cur.doneCount += 1;
-        activeItem = { indent, open: false, itemObj: null };
+        const itemObj = includeClosedItems ? { lines: [line] } : null;
+        if (mark === '~') {
+          cur.droppedCount += 1;
+          if (itemObj) cur.droppedItems.push(itemObj);
+        } else {
+          cur.doneCount += 1;
+          if (itemObj) cur.doneItems.push(itemObj);
+        }
+        activeItem = { indent, itemObj };
       }
       continue;
     }
 
     const lineIndent = computeIndentWidth((line.match(/^(\s*)/) || ['', ''])[1]);
     if (activeItem && lineIndent > activeItem.indent) {
-      if (activeItem.open && activeItem.itemObj) activeItem.itemObj.lines.push(line);
+      if (activeItem.itemObj) activeItem.itemObj.lines.push(line);
       continue;
     }
 
@@ -496,7 +505,7 @@ function parsePlanLedger(rawText, options = {}) {
       const itemObj = { lines: [line], inProgress: false, unmarked: true };
       cur.unmarkedCount += 1;
       cur.openItems.push(itemObj);
-      activeItem = { indent: computeIndentWidth(plain[1]), open: true, itemObj };
+      activeItem = { indent: computeIndentWidth(plain[1]), itemObj };
       continue;
     }
     activeItem = null;
@@ -561,16 +570,28 @@ function parsePlanLedger(rawText, options = {}) {
         : `${truncateUtf8ByChars(rawSec, Math.max(64, secMax - 24))}…（共 ${named.length} 节）`;
   }
 
-  const sectionStats = populated.map(({ name, headingLine, openCount: oc, inProgressCount: ic, doneCount: dc, droppedCount: rc, unmarkedCount: uc, totalCount: tc }) => ({
-    name,
-    headingLine,
-    openCount: oc,
-    inProgressCount: ic,
-    doneCount: dc,
-    droppedCount: rc,
-    unmarkedCount: uc,
-    totalCount: tc,
-  }));
+  const sectionStats = populated.map((s) => {
+    const stat = {
+      name: s.name,
+      headingLine: s.headingLine,
+      openCount: s.openCount,
+      inProgressCount: s.inProgressCount,
+      doneCount: s.doneCount,
+      droppedCount: s.droppedCount,
+      unmarkedCount: s.unmarkedCount,
+      totalCount: s.totalCount,
+    };
+    if (includeClosedItems) {
+      stat.doneItems = s.doneItems.map((it) => it.lines.join('\n'));
+      stat.droppedItems = s.droppedItems.map((it) => it.lines.join('\n'));
+      stat.openItems = s.openItems.map((it) => ({
+        text: it.lines.join('\n'),
+        inProgress: Boolean(it.inProgress),
+        unmarked: Boolean(it.unmarked),
+      }));
+    }
+    return stat;
+  });
   const baseFields = {
     totalCount,
     openCount,
